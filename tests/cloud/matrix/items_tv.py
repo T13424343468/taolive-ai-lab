@@ -7,6 +7,7 @@ import re
 import subprocess
 from pathlib import Path
 from harness import *  # noqa: F401,F403
+from harness import _nodes  # 下划线名不被 import * 导入（电视班T20/T24/T25 NameError实锤）
 
 
 def _list_open():
