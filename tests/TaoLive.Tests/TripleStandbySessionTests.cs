@@ -72,7 +72,7 @@ public class TripleStandbySessionTests
         RaceTimeout = raceTimeout ?? TimeSpan.FromSeconds(15),
     };
 
-    private static async Task WaitUntilAsync(Func<bool> condition, int timeoutMs = 5000)
+    private static async Task WaitUntilAsync(Func<bool> condition, int timeoutMs = 20000)   // 云机负载实锤（run 47916182747/47930047839 两度5s窗超时）：放宽到20s，快机不受影响
     {
         var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
         while (!condition())
