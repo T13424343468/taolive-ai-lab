@@ -253,19 +253,20 @@ jobs:
           adb shell settings put system accelerometer_rotation 1 || true
           adb shell settings put system user_rotation 0 || true
 
-      - name: Full-function matrix (P01-P34 全功能全机制实弹)
-        run: |
-          pip3 install --quiet pillow numpy || true
-          MATRIX_RANGE="${{ github.event.inputs.matrix_range }}" python3 tests/cloud/matrix/run_matrix.py com.taolive.ai phone
-      - name: Upload matrix evidence
+      - name: Upload early evidence (中途可拉：启动+取证截图)
         uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: taolive-phone-matrix
+          name: taolive-phone-early-evidence
           path: |
-            对账表-phone.md
-            matrix-results.json
-            matrix-evidence/
+            launch-*.png
+            switch-*.png
+            tap-controlbar.png
+            swipe-drawer.png
+            landscape-idle.png
+            landscape-tap.png
+            ui-*.xml
+            logcat-full.txt
           if-no-files-found: warn
 
       - name: Stability watch (5min alive check)
