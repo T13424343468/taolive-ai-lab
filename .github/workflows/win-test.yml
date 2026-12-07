@@ -344,7 +344,14 @@ jobs:
             $mb = if ($alive) { [int]($alive.WorkingSet64 / 1MB) } else { 0 }
             Add-Content $log "$m,$mb,$([bool]$alive)"
             Write-Host "soak min=$m mem=${mb}MB alive=$([bool]$alive)"
-            if (-not $alive) { Write-Host "SOAK_FAIL: 进程在第 $m 分钟退出"; Get-Content $log; exit 1 }
+            if (-not $alive) {
+              Write-Host "SOAK_FAIL: 进程在第 $m 分钟退出"
+              Get-Content $log
+              Write-Host "=== 崩溃取证：Application 事件日志近 10 分钟 Error ==="
+              Get-WinEvent -FilterHashtable @{LogName='Application'; Level=2; StartTime=(Get-Date).AddMinutes(-10)} -ErrorAction SilentlyContinue |
+                ForEach-Object { Write-Host "[$($_.TimeCreated)] $($_.ProviderName): $($_.Message)" } | Select-Object -First 40
+              exit 1
+            }
             if ($m % 5 -eq 0) { $shots++; Snap "soak-$(('{0:d2}' -f $shots))-min$m.png" }
           }
           Snap "soak-final.png"
