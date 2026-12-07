@@ -7,16 +7,20 @@ on:
         description: '矩阵分段（如 1-17 / 18-34），多开并行各占一台云机；留空跑全量'
         required: false
         default: ''
+      apk_from_run:
+        description: '复用已有构建：填原构建运行ID，跳过构建直接测（只改测试流程时用）'
+        required: false
+        default: ''
   push:
     branches: [main]
     paths:
       - 'src/**'
-      - '.github/workflows/phone-test.yml'
 
 jobs:
   build-phone-apk:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    if: ${{ inputs.apk_from_run == '' }}
     steps:
       - uses: actions/checkout@v4
       - name: Cache NuGet packages (跨轮保云：依赖不重下)
@@ -47,9 +51,21 @@ jobs:
   install-and-launch:
     runs-on: ubuntu-24.04
     needs: build-phone-apk
+    if: always() && (needs.build-phone-apk.result == 'success' || needs.build-phone-apk.result == 'skipped')
     timeout-minutes: 120
+    permissions:
+      actions: read
     steps:
+      - name: Download built APK (复用模式：从原构建取包)
+        if: ${{ inputs.apk_from_run != '' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: taolive-next-phone-apk
+          path: apk
+          run-id: ${{ inputs.apk_from_run }}
+          github-token: ${{ github.token }}
       - name: Download built APK
+        if: ${{ inputs.apk_from_run == '' }}
         uses: actions/download-artifact@v4
         with:
           name: taolive-next-phone-apk
