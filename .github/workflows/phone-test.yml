@@ -58,7 +58,7 @@ jobs:
       - name: Stage fresh APK
         run: |
           ls -la apk/
-          cp apk/*-Signed.apk TaoLive-phone.apk
+          cp apk/android-x64/*-Signed.apk TaoLive-phone.apk
           sha256sum TaoLive-phone.apk
 
       - name: Set up JDK 17
