@@ -57,6 +57,11 @@ public static partial class AuraWiring
             // 冷启动装配路径漏置 → 引擎直出、加工站装载完成也永无产出（管线不建，预热/资源日志全无））。
             // 读开关后立即同步引擎总闸，与 SetEnabled 口径一致。
             AuraVideoEngine.Current.HdrEnabled = Enabled;
+            // 云测排除法单点轮（老板令 2026-12-07）：预置档 aura_force_tier 强制判档，
+            // 模拟器无 HDR 屏/高档 GPU 也能单开杜比映射逐项排除；预置档不在=自动判档，产品路径零影响。
+            var forcedTier = prefs.GetString("aura_force_tier", null);
+            if (Enum.TryParse<AuraTier>(forcedTier, out var forced) && forced != AuraTier.DirectOut)
+                AuraVideoEngine.TierOverride = forced;
             // 版本侧判档账接线（partial 钩子：版本分支接账本与上报口；无实现=编译期整段剔除）
             WireStageProfile(prefs);
             // 能力表全量上诊断页（老板 2026-12-04 令「写完了就要用上，不要漏」）：硬解/芯片/GPU/内存账随装配落台账，

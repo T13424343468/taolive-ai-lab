@@ -33,6 +33,10 @@ public sealed class AuraVideoEngine
     /// 未认证=false：宿主偏好即使存了「开」也强制直出，防真机残留旧开关把病引擎接回画面。</summary>
     public static bool Certified { get; set; } = false;
 
+    /// <summary>云测判档强制（排除法单点轮专用，2026-12-07）：非空=跳过自动判档直接用指定档位。
+    /// 模拟器无 HDR 屏/高档 GPU，自动判档恒直出，单点轮靠宿主预置档指定档位逐项排除。</summary>
+    public static AuraTier? TierOverride { get; set; }
+
     /// <summary>当前档位（诊断页读数用）。</summary>
     public AuraTier Tier => _tier;
 
@@ -80,7 +84,7 @@ public sealed class AuraVideoEngine
     public void Initialize(Activity activity)
     {
         _caps = AuraDeviceProbe.Probe(activity);
-        _tier = AuraTierPolicy.Decide(_caps);
+        _tier = TierOverride ?? AuraTierPolicy.Decide(_caps);
         ProbeDisplay(activity);
         // 加工站判档（分树 2026-12-05）：判档随站实现走（版本侧宿主装配时经站 Initialize 完成），
         // 共享底层不摸站内部——不装配版本此处零引用零分支。

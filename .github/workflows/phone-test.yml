@@ -194,6 +194,7 @@ jobs:
           <map>
               <boolean name="orientation_lock" value="true" />
               <boolean name="orientation_lock_landscape" value="true" />
+              <string name="aura_force_tier" value="SdrEnhance" />
           </map>
           XML
           adb push taolive_prefs.xml /data/data/com.taolive.ai/shared_prefs/taolive_prefs.xml || echo "SEED_PUSH_FAILED"
