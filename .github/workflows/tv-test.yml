@@ -52,6 +52,7 @@ jobs:
     needs: build-tv-apk
     timeout-minutes: 120
     steps:
+      - uses: actions/checkout@v4
       - name: Download built APK
         uses: actions/download-artifact@v4
         with:
