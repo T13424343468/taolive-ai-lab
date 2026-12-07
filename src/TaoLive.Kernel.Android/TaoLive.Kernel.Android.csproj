@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0-android36.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <SupportedOSPlatformVersion>24</SupportedOSPlatformVersion>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Xamarin.AndroidX.Media3.ExoPlayer" Version="1.11.1" />
+    <PackageReference Include="Xamarin.AndroidX.Media3.ExoPlayer.Hls" Version="1.11.1" />
+    <PackageReference Include="Xamarin.AndroidX.Media3.DataSource" Version="1.11.1" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../TaoLive.Contracts/TaoLive.Contracts.csproj" />
+    <ProjectReference Include="../TaoLive.Playback/TaoLive.Playback.csproj" />
+    <!-- 引擎挂点分诊口（AI 版基线纠偏批 2026-12-03）：IVideoSinkDiagnostics 定义在适配层（纯 net10.0 无依赖，不成环） -->
+    <ProjectReference Include="../TaoLive.Shim/TaoLive.Shim.csproj" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.12.0" />
+    <PackageReference Include="xunit" Version="2.9.2" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" />
+    <PackageReference Include="coverlet.collector" Version="6.0.4" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/TaoLive.Contracts/TaoLive.Contracts.csproj" />
+    <ProjectReference Include="../../src/TaoLive.Data/TaoLive.Data.csproj" />
+    <ProjectReference Include="../../src/TaoLive.Playback/TaoLive.Playback.csproj" />
+    <ProjectReference Include="../../src/TaoLive.Services/TaoLive.Services.csproj" />
+    <!-- L3 会话层经别名引入：与适配层同名命名空间并存期（vc8 Shim 退役前）避免类型歧义 -->
+    <ProjectReference Include="../../src/TaoLive.Session/TaoLive.Session.csproj">
+      <Aliases>l3session</Aliases>
+    </ProjectReference>
+    <ProjectReference Include="../../src/TaoLive.Shim/TaoLive.Shim.csproj" />
+    <!-- 源名兜底推导（展开选源批）经别名引入：与适配层同名命名空间并存期隔离 -->
+    <ProjectReference Include="../../src/TaoLive.App/TaoLive.App.csproj">
+      <Aliases>app</Aliases>
+    </ProjectReference>
+  </ItemGroup>
+</Project>

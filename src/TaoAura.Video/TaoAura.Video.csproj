@@ -1,0 +1,33 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <!-- 多目标：net10.0 供纯逻辑单测与跨端复用；net10.0-android36.0 供安卓挂点（Surface/EGL/MediaCodec 硬解管线）。
+         AI 版基线纠偏批（2026-12-03 老板令「拿历史版本去做」）：自旧仓 taolive-2p0 整体移植入新一代工程。 -->
+    <TargetFrameworks>net10.0;net10.0-android36.0</TargetFrameworks>
+    <SupportedOSPlatformVersion Condition="'$(TargetFramework)'=='net10.0-android36.0'">24</SupportedOSPlatformVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <!-- TaoAura 画质引擎独立包（引擎轮子班 2026-12-01）：HDR 画质映射 + GPU 着色器管线。
+         零网络红线：本程序集禁止出现任何网络类型与网络调用（与 Kernel 同口径，验收=编译期扫描）。 -->
+    <PackageId>TaoAura.Video</PackageId>
+    <Version>1.0.0</Version>
+    <Authors>Tao</Authors>
+    <Description>TaoAura 画质引擎：HDR/画质增强 GPU 管线，MediaCodec 硬解友好，独立开关、失败降级直出。</Description>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <IsPackable>true</IsPackable>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(TargetFramework)'=='net10.0'">
+    <!-- 纯逻辑半边：安卓挂点与设备探测文件只在 net10.0-android 编译。
+         AI 优化站（AuraAiEnhancer）与日志出口（AuraLog）为纯逻辑零平台依赖，
+         Win 端 AI 落地批（2026-12-04 老板令「Win端也要全面对齐上云」）起在 net10.0 一并编译，
+         供 Win 壳层装配接缝（原生内核未装载=站关帧直通，既有设计）。 -->
+    <Compile Remove="AuraVideoPipeline.cs;AuraDeviceProbe.cs;AuraVideoEngine.cs;IAuraVideoSink.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="TaoAura.Video.Tests" />
+    <InternalsVisibleTo Include="TaoLive.Phone" />
+    <InternalsVisibleTo Include="TaoLive.Tv" />
+  </ItemGroup>
+</Project>

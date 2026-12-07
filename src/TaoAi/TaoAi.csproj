@@ -1,0 +1,35 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- AI 模块（分树改造 2026-12-05，老板令「两个版本要分树，出包别清一堆加一堆」）：
+       AI 全部家当收拢本模块——C# 内核包装、JNI 声明、模型资产、libtaoai.so（arm64+armv7）。
+       宿主（Phone/TV）引用本模块=AI 版；不引用（-p:TaoAiPackage=false）=常规版，
+       模型/内核/JNI 自动全进全出，出包不再搬库清缓存。 -->
+  <PropertyGroup>
+    <TargetFramework>net10.0-android36.0</TargetFramework>
+    <SupportedOSPlatformVersion>24</SupportedOSPlatformVersion>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- 内核包装实现引擎公开接缝 INativeAiKernel（public，无 Internals 依赖；接口在 TaoAi.Core） -->
+    <ProjectReference Include="../TaoAura.Video/TaoAura.Video.csproj" />
+    <ProjectReference Include="../TaoAi.Core/TaoAi.Core.csproj" />
+    <!-- 音频处理器（2026-12-05 音频接线班）：BaseAudioProcessor 挂 ExoPlayer 音频链，随 AI 模块进出 -->
+    <PackageReference Include="Xamarin.AndroidX.Media3.Common" Version="1.11.1" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- AI 原生内核 JNI 声明随包（libtaoai.so 缺失时调用侧 try/catch 关 AI 站，播放不受影响） -->
+    <AndroidJavaSource Include="Jni/com/taolive/kernel/TaoAiJni.java" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- 模型资产随包（内核 init 必需：int8 超分 / fp32 超分 / RIFE 超帧） -->
+    <AndroidAsset Include="Assets\taoai_models\**" />
+  </ItemGroup>
+
+  <!-- lib/arm64-v8a、lib/armeabi-v7a 下的 libtaoai.so 按目录约定自动进包（XA4301 口径：
+       只落文件不写 AndroidNativeLibrary 条目；16KB 页对齐由内核库链接口径保证）。 -->
+
+</Project>

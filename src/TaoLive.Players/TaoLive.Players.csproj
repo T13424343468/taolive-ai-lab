@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0-android36.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../TaoLive.Shim/TaoLive.Shim.csproj" />
+    <ProjectReference Include="../TaoLive.Kernel.Android/TaoLive.Kernel.Android.csproj" />
+    <ProjectReference Include="../TaoLive.Contracts/TaoLive.Contracts.csproj" />
+    <ProjectReference Include="../TaoLive.Playback/TaoLive.Playback.csproj" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,267 @@
+name: next-tv-emulator-test
+
+on:
+  workflow_dispatch:
+    inputs:
+      matrix_range:
+        description: '矩阵分段（如 1-17 / 18-34），多开并行各占一台云机；留空跑全量'
+        required: false
+        default: ''
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - '.github/workflows/tv-test.yml'
+
+jobs:
+  build-tv-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cache NuGet packages (跨轮保云：依赖不重下)
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('src/**/*.csproj') }}
+          restore-keys: nuget-${{ runner.os }}-
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.404'
+      - name: Install android workload
+        run: dotnet workload install android
+      - name: Build Release (single-thread, no gcServer — 防 ILLink OOM)
+        run: |
+          export DOTNET_gcServer=0
+          # CI 模拟器为 x86_64：包加挂 x64 ABI 才装得上（交付包仍按老板令沙箱单出 arm32，不受影响）。
+          # RID 经环境变量喂 csproj 条件属性——-p: 命令行传分号被 MSBuild 拆值（MSB1006），%3B 转义后仍 NETSDK1083
+          export TAOLIVE_TV_RIDS="android-arm;android-x64"
+          dotnet build src/TaoLive.Tv/TaoLive.Tv.csproj -c Release -maxcpucount:1 -p:UseSharedCompilation=false
+      - uses: actions/upload-artifact@v4
+        with:
+          name: taolive-next-tv-apk
+          path: src/TaoLive.Tv/bin/Release/net10.0-android36.0/*-Signed.apk
+          if-no-files-found: error
+
+  install-and-launch:
+    runs-on: ubuntu-24.04
+    needs: build-tv-apk
+    timeout-minutes: 120
+    steps:
+      - name: Download built APK
+        uses: actions/download-artifact@v4
+        with:
+          name: taolive-next-tv-apk
+          path: apk
+
+      - name: Stage fresh APK
+        run: |
+          ls -la apk/
+          cp apk/*-Signed.apk TaoLive-tv.apk
+          sha256sum TaoLive-tv.apk
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Free runner disk (云机盘紧：清预装工具链腾空间)
+        run: |
+          df -h / | tail -1
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/.ghcup /opt/hostedtoolcache/go || true
+          sudo docker image prune -af > /dev/null 2>&1 || true
+          df -h / | tail -1
+
+      - name: Install Android SDK (base)
+        run: |
+          ANDROID_HOME=$RUNNER_TEMP/android-sdk
+          mkdir -p $ANDROID_HOME/cmdline-tools
+          curl -sSL -o cmdline-tools.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+          unzip -q cmdline-tools.zip -d $ANDROID_HOME/cmdline-tools
+          mv $ANDROID_HOME/cmdline-tools/cmdline-tools $ANDROID_HOME/cmdline-tools/latest
+          export ANDROID_SDK_ROOT=$ANDROID_HOME
+          export PATH=$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager --list | awk '{gsub(/^ +/,""); sub(/ .*/,""); print}' | grep -E '^system-images;android-[0-9]+;[a-z_]+;x86_64$' | sort -u | tee /tmp/x86-images.txt
+          PICK=""
+          for CAND in "system-images;android-31;google_apis;x86_64" "system-images;android-30;google_apis;x86_64"; do
+            if grep -qxF "$CAND" /tmp/x86-images.txt; then PICK="$CAND"; break; fi
+          done
+          [ -n "$PICK" ] || { echo "NO_X86_IMAGE_AVAILABLE"; cat /tmp/x86-images.txt; exit 1; }
+          echo "PICKED=$PICK"
+          echo "PICK=$PICK" >> $GITHUB_ENV
+          sdkmanager "platform-tools" "emulator" "$PICK"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> $GITHUB_ENV
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> $GITHUB_ENV
+          echo "$ANDROID_HOME/cmdline-tools/latest/bin" >> $GITHUB_PATH
+          echo "$ANDROID_HOME/platform-tools" >> $GITHUB_PATH
+
+      - name: Create AVD (TV shape 1080p landscape)
+        run: |
+          set -e
+          export ANDROID_AVD_HOME=$HOME/.android/avd
+          export ANDROID_USER_HOME=$HOME/.android
+          mkdir -p "$ANDROID_AVD_HOME"
+          echo no | avdmanager create avd -n testtv -k "$PICK" || true
+          CFG=$ANDROID_AVD_HOME/testtv.avd/config.ini
+          grep -q '^hw.lcd.width=' "$CFG" && sed -i 's|^hw.lcd.width=.*|hw.lcd.width=1920|' "$CFG" || echo 'hw.lcd.width=1920' >> "$CFG"
+          grep -q '^hw.lcd.height=' "$CFG" && sed -i 's|^hw.lcd.height=.*|hw.lcd.height=1080|' "$CFG" || echo 'hw.lcd.height=1080' >> "$CFG"
+          grep -q '^hw.lcd.density=' "$CFG" && sed -i 's|^hw.lcd.density=.*|hw.lcd.density=160|' "$CFG" || echo 'hw.lcd.density=160' >> "$CFG"
+          grep -q '^hw.gpu.enabled=' "$CFG" && sed -i 's|^hw.gpu.enabled=.*|hw.gpu.enabled=no|' "$CFG" || echo 'hw.gpu.enabled=no' >> "$CFG"
+          grep -q '^hw.gpu.mode=' "$CFG" && sed -i 's|^hw.gpu.mode=.*|hw.gpu.mode=off|' "$CFG" || echo 'hw.gpu.mode=off' >> "$CFG"
+          grep -q '^hw.cpu.ncore=' "$CFG" && sed -i 's|^hw.cpu.ncore=.*|hw.cpu.ncore=4|' "$CFG" || echo 'hw.cpu.ncore=4' >> "$CFG"
+          grep -q '^hw.ramSize=' "$CFG" && sed -i 's|^hw.ramSize=.*|hw.ramSize=2048|' "$CFG" || echo 'hw.ramSize=2048' >> "$CFG"
+          # 云机盘紧（runner 实锤：可用 6.7G < 默认 userdata 7.4G）：缩 userdata/cache 分区
+          grep -q '^disk.dataPartition.size=' "$CFG" && sed -i 's|^disk.dataPartition.size=.*|disk.dataPartition.size=2048MB|' "$CFG" || echo 'disk.dataPartition.size=2048MB' >> "$CFG"
+          grep -q '^disk.cachePartition.size=' "$CFG" && sed -i 's|^disk.cachePartition.size=.*|disk.cachePartition.size=128MB|' "$CFG" || echo 'disk.cachePartition.size=128MB' >> "$CFG"
+          cat "$CFG"
+
+      - name: Boot emulator (KVM if available, else TCG)
+        run: |
+          set -x
+          export ANDROID_AVD_HOME=$HOME/.android/avd
+          export ANDROID_USER_HOME=$HOME/.android
+          if [ -w /dev/kvm ] || groups | grep -qw kvm; then
+            ACCEL=""
+            echo "USING_KVM"
+          else
+            sudo chmod 666 /dev/kvm 2>/dev/null && ACCEL="" && echo "USING_KVM_AFTER_CHMOD" || ACCEL="-no-accel"
+            [ -n "$ACCEL" ] && echo "USING_TCG_FALLBACK"
+          fi
+          EMU=$ANDROID_HOME/emulator/emulator
+          set +e
+          "$EMU" @testtv -no-window -no-audio -no-boot-anim -no-snapshot $ACCEL -gpu swiftshader_indirect -memory 3072 -show-kernel > emulator.log 2>&1 &
+          EMUPID=$!
+          sleep 45
+          if ! kill -0 $EMUPID 2>/dev/null; then
+            echo "EMULATOR_DIED_AT_START"
+            cat emulator.log
+            exit 1
+          fi
+          echo "ENGINE_ALIVE_AFTER_45S"
+
+      - name: Wait for boot (bounded, fast-fail)
+        run: |
+          START=$SECONDS
+          while true; do
+            if timeout 40 adb wait-for-device; then
+              if timeout 40 adb shell getprop sys.boot_completed 2>/dev/null | grep -q '^1$'; then
+                echo "BOOT_COMPLETED"
+                break
+              fi
+            fi
+            if [ $((SECONDS - START)) -gt 6000 ]; then
+              echo "BOOT_TIMEOUT_100MIN"
+              tail -120 emulator.log || true
+              exit 1
+            fi
+            sleep 15
+          done
+          adb shell getprop ro.build.version.release || true
+          adb shell getprop ro.product.cpu.abilist || true
+
+      - name: Install APK (新一代电视版)
+        run: |
+          adb install -r TaoLive-tv.apk
+          adb shell pm list packages | grep com.taolive.tv || echo "PACKAGE_NOT_FOUND"
+
+      - name: Launch app and capture evidence
+        run: |
+          adb logcat -G 16M || true
+          adb logcat -c
+          (adb logcat -v time > logcat-continuous.txt 2>&1 &) || true
+          adb shell monkey -p com.taolive.tv -c android.intent.category.LAUNCHER 1 || true
+          sleep 60
+          adb shell "dumpsys activity activities | grep -i taolive.tv" || echo "ACTIVITY_NOT_TOP"
+          adb logcat -d > logcat-full.txt || true
+          adb shell screencap -p /sdcard/launch.png && adb pull /sdcard/launch.png launch-60s.png || true
+          # 换台验证（老板令 2026-12-01「不会换个台测？能不能灵活点？」）：上下键切邻台逐台取证，
+          # 不再只盯默认台一条路——默认台被风控拒了，邻台还有别的源可验
+          adb shell input keyevent 20
+          sleep 45
+          adb shell screencap -p /sdcard/launch.png && adb pull /sdcard/launch.png switch-1-45s.png || true
+          adb shell input keyevent 20
+          sleep 45
+          adb shell screencap -p /sdcard/launch.png && adb pull /sdcard/launch.png switch-2-90s.png || true
+          adb shell input keyevent 19
+          sleep 30
+          adb shell screencap -p /sdcard/launch.png && adb pull /sdcard/launch.png switch-back-30s.png || true
+          sleep 60
+          adb shell screencap -p /sdcard/launch.png && adb pull /sdcard/launch.png launch-240s.png || true
+          adb shell "dumpsys activity processes | grep -i taolive.tv | head -20" > proc-info.txt || true
+          adb shell "ps -A | grep taolive" > proc-ps.txt || true
+          adb shell "dumpsys dropbox --print" > dropbox.txt 2>/dev/null || echo "NO_DROPBOX"
+          grep -c taolive dropbox.txt > dropbox-taolive-count.txt || true
+
+      - name: Page-by-page state walkthrough (九.9 全面覆盖：逐页逐状态截图，跑完逐帧亲看留痕)
+        run: |
+          shot() { adb shell screencap -p /sdcard/w.png && adb pull /sdcard/w.png "$1" >/dev/null 2>&1; echo "shot: $1"; }
+          # 主菜单（Menu 键）与焦点移动各状态
+          adb shell input keyevent 82; sleep 2; shot page-menu-open.png
+          adb shell input keyevent 20; sleep 1; shot page-menu-focus1.png
+          adb shell input keyevent 20; sleep 1; shot page-menu-focus2.png
+          adb shell input keyevent 20; sleep 1; shot page-menu-focus3.png
+          adb shell input keyevent 23; sleep 2; shot page-menu-enter.png
+          adb shell input keyevent 4;  sleep 2; shot page-back-from-enter.png
+          # 数字键频道号胶囊
+          adb shell input keyevent 8;  sleep 1; shot page-numcapsule-1.png
+          adb shell input keyevent 9;  sleep 1; shot page-numcapsule-2.png
+          adb shell input keyevent 4;  sleep 1; shot page-numcapsule-cleared.png
+          # 设置页进出与档位切换
+          adb shell input keyevent 82; sleep 2
+          adb shell input keyevent 20; sleep 1; adb shell input keyevent 23; sleep 2; shot page-settings-attempt.png
+          adb shell input keyevent 19; sleep 1; shot page-settings-nav.png
+          adb shell input keyevent 23; sleep 2; shot page-settings-toggle.png
+          adb shell input keyevent 4;  sleep 2; shot page-settings-back.png
+          adb shell input keyevent 4;  sleep 2; shot page-final.png
+          adb shell "ps -A | grep taolive" > proc-after-walk.txt || true
+          if [ -s proc-after-walk.txt ]; then echo "WALKTHROUGH_APP_ALIVE"; else echo "WALKTHROUGH_APP_DEAD"; fi
+
+      - name: Full-function matrix (T01-T29 全功能全机制实弹)
+        run: |
+          pip3 install --quiet pillow numpy || true
+          MATRIX_RANGE="${ github.event.inputs.matrix_range }" python3 tests/cloud/matrix/run_matrix.py com.taolive.tv tv
+      - name: Upload matrix evidence
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: taolive-tv-matrix
+          path: |
+            对账表-tv.md
+            matrix-results.json
+            matrix-evidence/
+          if-no-files-found: warn
+
+      - name: Stability watch (5min alive check)
+        run: |
+          sleep 300
+          adb shell "ps -A | grep taolive" > proc-ps-5min.txt || true
+          adb shell screencap -p /sdcard/launch.png && adb pull /sdcard/launch.png launch-8min.png || true
+          adb shell "dumpsys dropbox --print" > dropbox-5min.txt 2>/dev/null || true
+          if [ -s proc-ps-5min.txt ]; then echo "APP_ALIVE_AT_5MIN"; else echo "APP_DEAD_AT_5MIN"; fi
+
+      - name: Upload evidence
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: taolive-next-tv-evidence
+          path: |
+            launch-*.png
+            switch-*.png
+            page-*.png
+            proc-after-walk.txt
+            logcat-full.txt
+            logcat-continuous.txt
+            proc-info.txt
+            proc-ps.txt
+            proc-ps-5min.txt
+            dropbox.txt
+            dropbox-5min.txt
+            dropbox-taolive-count.txt
+            emulator.log
+          if-no-files-found: warn

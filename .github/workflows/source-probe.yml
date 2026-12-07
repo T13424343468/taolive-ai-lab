@@ -1,0 +1,76 @@
+name: next-source-cloud-probe
+
+on:
+  workflow_dispatch:
+    inputs:
+      sources_json:
+        description: 'JSON array of {name,url} objects to probe on cloud runner network'
+        required: true
+        default: '[{"name":"延边卫视","url":"https://srs.iyb983.cn:443/video/CYS/index.m3u8"}]'
+
+jobs:
+  cloud-probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Probe sources (curl + ffprobe, cloud network)
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg jq > /dev/null 2>&1
+          cat > sources.json <<'JSON'
+          ${{ github.event.inputs.sources_json }}
+          JSON
+          RESULT=""
+          COUNT=$(jq length sources.json)
+          for i in $(seq 0 $((COUNT-1))); do
+            NAME=$(jq -r ".[$i].name" sources.json)
+            URL=$(jq -r ".[$i].url" sources.json)
+            echo "=== [$i] $NAME | $URL"
+            LIST=$(curl -sS -m 10 -o /tmp/list.out -w "%{http_code}" "$URL" 2>/tmp/curl.err || echo "CURL_FAIL")
+            echo "list_http=$LIST err=$(head -1 /tmp/curl.err)"
+            VERDICT="FAIL_LIST"
+            if [ "$LIST" = "200" ]; then
+              if grep -q "EXT-X-ENDLIST" /tmp/list.out 2>/dev/null; then
+                VERDICT="FAKE_LIVE_ENDLIST"
+              elif grep -q "EXTM3U" /tmp/list.out 2>/dev/null; then
+                SEG=$(grep -v '^#' /tmp/list.out | grep -v '^$' | tail -1)
+                SEGBASE=$(echo "$URL" | sed 's|[^/]*$||')
+                case "$SEG" in http*) SEGURL="$SEG";; *) SEGURL="$SEGBASE$SEG";; esac
+                if echo "$SEG" | grep -q "m3u8"; then
+                  curl -sS -m 10 -o /tmp/list2.out "$SEGURL" 2>/dev/null
+                  SEG2=$(grep -v '^#' /tmp/list2.out | grep -v '^$' | tail -1)
+                  SEG2BASE=$(echo "$SEGURL" | sed 's|[^/]*$||')
+                  case "$SEG2" in http*) SEGURL="$SEG2";; *) SEGURL="$SEG2BASE$SEG2";; esac
+                fi
+                T0=$(date +%s%N)
+                HTTP=$(curl -sS -m 6 -o /tmp/seg.bin -w "%{http_code}" "$SEGURL" 2>/dev/null || echo "SEG_FAIL")
+                T1=$(date +%s%N)
+                SIZE=$(stat -c%s /tmp/seg.bin 2>/dev/null || echo 0)
+                MS=$(( (T1-T0)/1000000 ))
+                echo "seg_http=$HTTP bytes=$SIZE ms=$MS"
+                if [ "$HTTP" = "200" ] && [ "$SIZE" -gt 10000 ]; then
+                  if ffprobe -v error -show_entries stream=codec_name,codec_type -of csv=p=0 /tmp/seg.bin > /tmp/probe.out 2>/dev/null && [ -s /tmp/probe.out ]; then
+                    VERDICT="LIVE_OK"
+                    echo "media=$(paste -sd, /tmp/probe.out)"
+                  else
+                    VERDICT="SEG_NO_MEDIA"
+                  fi
+                else
+                  VERDICT="SEG_FAIL_$HTTP"
+                fi
+              else
+                VERDICT="NOT_M3U8"
+              fi
+            fi
+            echo "VERDICT[$NAME]=$VERDICT"
+            RESULT="$RESULT{\"name\":\"$NAME\",\"url\":\"$URL\",\"verdict\":\"$VERDICT\"}\n"
+          done
+          echo -e "$RESULT" > probe-results.txt
+          cat probe-results.txt
+
+      - name: Upload results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: source-probe-results
+          path: probe-results.txt
+          if-no-files-found: warn

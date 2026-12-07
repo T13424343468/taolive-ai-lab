@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.taolive.ai"
+    android:versionCode="29"
+    android:versionName="2.1">
+  <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="36" />
+  <uses-permission android:name="android.permission.INTERNET" />
+  <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+  <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+  <!-- 老板令 2026-11-27 #20「切后台要保活」：前台服务持有进程，后台继续灌满水位、切回无缝续播 -->
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+  <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+  <!-- 手机口径：明文直播源放行 + 全屏主题（水墨深底，与电视端同源）；
+       主入口 Activity 不在清单声明（vc53 口径）：MainLauncher 特性已在壳层注册，
+       清单再声明一次=两个启动器入口=桌面出两个图标（真机 11-15 老板镜实锤） -->
+  <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+  <!-- vc145 老板令（2026-11-28「关闭顶级和返回上一级为什么要画两次」）：预测式返回系统动画在
+       Android 15/16 上首滑先吃动画不派发，关层要画两次——摘掉预测式返回（false=系统忽略
+       OnBackInvokedCallback、不跑返回动画，手势回落 OnBackPressed/KEYCODE_BACK 原路），
+       滑一次=关层/回上级，画两次只留给系统退出。 -->
+  <!-- 备份还原闸（老板 2026-12-03 00:4x 真机截图令）：allowBackup 默认开，卸载重装时系统把
+       旧库 taolive.db 原样还原，清退批移出的央1错挂源随之复活、预置库永远落不了位——
+       直播台单无云备份价值，整机关备份（含 D2D 与 OEM 侧通道），库随卸载真清零。 -->
+  <application android:label="TaoLiveAI" android:icon="@mipmap/ic_launcher"
+               android:theme="@style/TaoLiveTheme"
+               android:allowBackup="false"
+               android:enableOnBackInvokedCallback="false"
+               android:usesCleartextTraffic="true">
+    <!-- 后台保活前台服务（老板令 2026-11-27 #20）：切后台起、回前台撤 -->
+    <service android:name="com.taolive.phone.KeepAliveService"
+             android:exported="false"
+             android:foregroundServiceType="mediaPlayback" />
+  </application>
+</manifest>

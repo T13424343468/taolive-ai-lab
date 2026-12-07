@@ -1,0 +1,337 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Window
+    x:Class="TaoLive.Win.MainWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+    xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+    xmlns:local="TaoLive.Win"
+    mc:Ignorable="d"
+    Title="TaoLive">
+
+    <!-- v5 黑底框线沉浸式：播放舞台常驻底层，全部界面元素浮在其上 -->
+    <Grid x:Name="Root" Background="{ThemeResource PaperBrush}" KeyDown="OnRootKeyDown">
+
+        <!-- 播放舞台（画中画时被重定位进 PipHost，同流续播） -->
+        <MediaPlayerElement x:Name="Stage" AutoPlay="False" Stretch="Uniform" />
+
+        <!-- 缓冲/换线浮层（PC对齐批⑨）：Loading=正在缓冲、Recovering=正在换线，出画/故障即撤 -->
+        <Border x:Name="StateOverlay" HorizontalAlignment="Center" VerticalAlignment="Center"
+                CornerRadius="10" Background="{StaticResource GlassBrush}"
+                BorderBrush="{StaticResource LineBrush}" BorderThickness="1"
+                Padding="18,10" Visibility="Collapsed" IsHitTestVisible="False">
+            <TextBlock x:Name="OverlayText" Text="正在缓冲…" FontSize="{StaticResource SizeBody}"
+                       Foreground="{StaticResource InkBrush}" />
+        </Border>
+
+        <!-- 频道号提示胶囊（PC对齐批⑪）：数字输入显示「正在输入：12_」，1.5 秒超时或起播即撤 -->
+        <Border x:Name="DigitPill" HorizontalAlignment="Center" VerticalAlignment="Bottom"
+                Margin="0,0,16,84" CornerRadius="14" Background="{StaticResource GlassBrush}"
+                BorderBrush="{StaticResource LineBrush}" BorderThickness="1"
+                Padding="14,6" Visibility="Collapsed" IsHitTestVisible="False">
+            <TextBlock x:Name="DigitPillText" Text="" FontSize="{StaticResource SizeBody}"
+                       Foreground="{StaticResource InkBrush}" />
+        </Border>
+
+        <!-- 吐司（PC对齐批⑭）：底部居中 2 秒自撤 -->
+        <Border x:Name="ToastBorder" HorizontalAlignment="Center" VerticalAlignment="Bottom"
+                Margin="0,0,16,72" CornerRadius="8" Background="{StaticResource GlassBrush}"
+                BorderBrush="{StaticResource LineBrush}" BorderThickness="1"
+                Padding="14,8" Visibility="Collapsed" IsHitTestVisible="False">
+            <TextBlock x:Name="ToastText" Text="" FontSize="{StaticResource SizeCaption}"
+                       Foreground="{StaticResource InkBrush}" />
+        </Border>
+
+        <!-- ===== 顶部标题栏 ===== -->
+        <Border x:Name="TitleBar" Height="48" VerticalAlignment="Top"
+                Background="Transparent" Padding="16,0">
+            <Grid ColumnSpacing="12">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Grid.Column="0" Text="TaoLive" FontWeight="SemiBold"
+                           FontSize="{StaticResource SizeTitle}"
+                           Foreground="{ThemeResource InkBrush}" VerticalAlignment="Center" />
+                <TextBlock x:Name="NowPlayingText" Grid.Column="1" VerticalAlignment="Center"
+                           FontSize="{StaticResource SizeBody}"
+                           Foreground="{ThemeResource Ink2Brush}" />
+                <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center"
+                  Margin="0,0,148,0">
+                    <Button x:Name="BtnOverview" Style="{StaticResource GhostButton}"
+                            Content="总览 /" Click="OnToggleOverview" />
+                    <Button x:Name="BtnSettings" Style="{StaticResource GhostButton}"
+                            Content="设置" Click="OnToggleSettings" />
+                    <Button x:Name="BtnShortcuts" Style="{StaticResource GhostButton}"
+                            Content="快捷键 ?" Click="OnShowShortcuts" />
+                    <!-- 诊断面板（PC对齐批⑰）：内核水位/会话状态/双通道/最近错误一屏看全 -->
+                    <Button x:Name="BtnDiag" Style="{StaticResource GhostButton}"
+                            Content="诊断" Click="OnToggleDiag" />
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <!-- ===== 左侧导航 ===== -->
+        <StackPanel x:Name="NavRail" Width="160" HorizontalAlignment="Left"
+                    VerticalAlignment="Top" Margin="8,56,0,0" Spacing="2">
+            <Button x:Name="NavOverview" Style="{StaticResource NavButton}"
+                    Content="频道总览" Click="OnToggleOverview" />
+            <Button x:Name="NavNow" Style="{StaticResource NavButton}"
+                    Content="播放页" Click="OnCloseDrawers" />
+            <Button x:Name="NavSettings" Style="{StaticResource NavButton}"
+                    Content="设置" Click="OnToggleSettings" />
+        </StackPanel>
+
+        <!-- ===== 右侧信息浮层（KPI 格 + 节目单 + 备源面板） ===== -->
+        <Border x:Name="InfoPanel" Width="320" HorizontalAlignment="Right" VerticalAlignment="Stretch"
+                Margin="0,56,12,84" CornerRadius="12"
+                Background="{ThemeResource GlassBrush}"
+                BorderBrush="{ThemeResource LineBrush}" BorderThickness="1" Loaded="OnGlassLoaded">
+            <ScrollViewer Padding="14,12">
+                <StackPanel Spacing="14">
+                    <!-- KPI 四格 -->
+                    <Grid ColumnSpacing="8" RowSpacing="8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition /><ColumnDefinition />
+                            <ColumnDefinition /><ColumnDefinition />
+                        </Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" /><RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
+                        <StackPanel Grid.Row="0" Grid.Column="0" Spacing="2">
+                            <TextBlock Style="{StaticResource KpiValue}" x:Name="KpiSources" Text="—" />
+                            <TextBlock Style="{StaticResource KpiLabel}" Text="备源" />
+                        </StackPanel>
+                        <StackPanel Grid.Row="0" Grid.Column="1" Spacing="2">
+                            <TextBlock Style="{StaticResource KpiValue}" x:Name="KpiFirstFrame" Text="—" />
+                            <TextBlock Style="{StaticResource KpiLabel}" Text="出画" />
+                        </StackPanel>
+                        <StackPanel Grid.Row="0" Grid.Column="2" Spacing="2">
+                            <TextBlock Style="{StaticResource KpiValue}" x:Name="KpiHealth" Text="—" />
+                            <TextBlock Style="{StaticResource KpiLabel}" Text="健康" />
+                        </StackPanel>
+                        <StackPanel Grid.Row="0" Grid.Column="3" Spacing="2">
+                            <TextBlock Style="{StaticResource KpiValue}" x:Name="KpiQuality" Text="—" />
+                            <TextBlock Style="{StaticResource KpiLabel}" Text="画质" />
+                        </StackPanel>
+                        <!-- 水位/状态灯/连播（PC对齐批⑩⑫）：1 秒泵刷新 -->
+                        <StackPanel Grid.Row="1" Grid.Column="0" Spacing="2">
+                            <TextBlock Style="{StaticResource KpiValue}" x:Name="KpiWater" Text="—" FontSize="20" />
+                            <TextBlock Style="{StaticResource KpiLabel}" Text="水位" />
+                        </StackPanel>
+                        <StackPanel Grid.Row="1" Grid.Column="1" Spacing="2">
+                            <TextBlock Style="{StaticResource KpiValue}" x:Name="KpiLight" Text="●" FontSize="20"
+                                       Foreground="{StaticResource BamBrush}" />
+                            <TextBlock Style="{StaticResource KpiLabel}" Text="状态灯" />
+                        </StackPanel>
+                        <StackPanel Grid.Row="1" Grid.Column="2" Grid.ColumnSpan="2" Spacing="2">
+                            <TextBlock Style="{StaticResource KpiValue}" x:Name="KpiDuration" Text="—" FontSize="20" />
+                            <TextBlock Style="{StaticResource KpiLabel}" Text="连播" />
+                        </StackPanel>
+                    </Grid>
+
+                    <!-- 当前节目 -->
+                    <StackPanel Spacing="6">
+                        <TextBlock Text="正在播出" Style="{StaticResource KpiLabel}" />
+                        <TextBlock x:Name="EpgNowText" TextWrapping="Wrap" FontSize="{StaticResource SizeBody}"
+                                   Foreground="{ThemeResource InkBrush}" Text="—" />
+                    </StackPanel>
+
+                    <!-- 节目单 -->
+                    <StackPanel Spacing="6">
+                        <TextBlock Text="节目单" Style="{StaticResource KpiLabel}" />
+                        <ListView x:Name="EpgList" MaxHeight="220" SelectionMode="None"
+                                  IsItemClickEnabled="False">
+                            <ListView.ItemTemplate>
+                                <DataTemplate>
+                                    <TextBlock Text="{Binding}" FontSize="{StaticResource SizeCaption}"
+                                               Foreground="{ThemeResource Ink2Brush}" TextWrapping="Wrap" />
+                                </DataTemplate>
+                            </ListView.ItemTemplate>
+                        </ListView>
+                    </StackPanel>
+
+                    <!-- 备源面板 -->
+                    <StackPanel Spacing="6">
+                        <TextBlock Text="备源" Style="{StaticResource KpiLabel}" />
+                        <ListView x:Name="SourceList" MaxHeight="260" SelectionMode="None"
+                                  IsItemClickEnabled="True" ItemClick="OnSourceClicked">
+                            <ListView.ItemTemplate>
+                                <DataTemplate x:DataType="local:SourceRow">
+                                    <TextBlock Text="{x:Bind Text}" FontSize="{StaticResource SizeCaption}"
+                                               Foreground="{x:Bind RowBrush}" TextWrapping="Wrap" />
+                                </DataTemplate>
+                            </ListView.ItemTemplate>
+                        </ListView>
+                    </StackPanel>
+                </StackPanel>
+            </ScrollViewer>
+        </Border>
+
+        <!-- ===== 底部控制条 ===== -->
+        <Border x:Name="ControlBar" Height="56" VerticalAlignment="Bottom" Margin="12,0,12,12"
+                CornerRadius="10" Background="{ThemeResource GlassBrush}"
+                BorderBrush="{ThemeResource LineBrush}" BorderThickness="1" Padding="12,0"
+                Loaded="OnGlassLoaded">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                    <Button x:Name="BtnPlayPause" Style="{StaticResource GhostButton}" Content="暂停"
+                            Click="OnPlayPause" />
+                    <Button x:Name="BtnMute" Style="{StaticResource GhostButton}" Content="静音 M"
+                            Click="OnToggleMute" />
+                    <Slider x:Name="VolumeSlider" Width="120" Minimum="0" Maximum="100" Value="100"
+                            VerticalAlignment="Center" ValueChanged="OnVolumeChanged" />
+                </StackPanel>
+                <TextBlock x:Name="ClockText" Grid.Column="1" HorizontalAlignment="Center"
+                           VerticalAlignment="Center" FontSize="{StaticResource SizeBody}"
+                           Foreground="{ThemeResource Ink3Brush}" />
+                <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                    <Button x:Name="BtnFav" Style="{StaticResource GhostButton}" Content="收藏"
+                            Click="OnToggleFavorite" />
+                    <Button x:Name="BtnPip" Style="{StaticResource GhostButton}" Content="画中画 P"
+                            Click="OnTogglePip" />
+                    <Button x:Name="BtnFullscreen" Style="{StaticResource GhostButton}" Content="全屏 F"
+                            Click="OnToggleFullscreen" />
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <!-- ===== 总览抽屉（左滑出：分类页签/搜索/频道列表） ===== -->
+        <Border x:Name="OverviewDrawer" Width="420" HorizontalAlignment="Left" VerticalAlignment="Stretch"
+                Margin="0,48,0,0" Style="{StaticResource DrawerBorder}" Visibility="Collapsed"
+                Loaded="OnGlassLoaded">
+            <Grid Padding="12,10" RowSpacing="8">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
+                <ScrollViewer Grid.Row="0" HorizontalScrollBarVisibility="Hidden"
+                              HorizontalScrollMode="Auto" VerticalScrollMode="Disabled">
+                    <StackPanel x:Name="CategoryTabs" Orientation="Horizontal" Spacing="6" />
+                </ScrollViewer>
+                <TextBox x:Name="SearchBox" Grid.Row="1" PlaceholderText="搜索频道（回车确认）"
+                         KeyDown="OnSearchKeyDown" />
+                <Grid Grid.Row="2">
+                    <ListView x:Name="ChannelList" SelectionMode="None"
+                              IsItemClickEnabled="True" ItemClick="OnChannelClicked">
+                        <ListView.ItemTemplate>
+                            <DataTemplate>
+                                <TextBlock Text="{Binding}" FontSize="{StaticResource SizeBody}"
+                                           Foreground="{StaticResource InkBrush}" TextTrimming="CharacterEllipsis" />
+                            </DataTemplate>
+                        </ListView.ItemTemplate>
+                    </ListView>
+                    <!-- 空态引导（PC对齐批⑧）：列表无频道时给指路文案，不留白板 -->
+                    <TextBlock x:Name="EmptyHint" Text="没有找到频道——换个分类页签，或用上方搜索框找台"
+                               Foreground="{StaticResource Ink3Brush}" FontSize="{StaticResource SizeBody}"
+                               HorizontalAlignment="Center" VerticalAlignment="Center"
+                               TextWrapping="Wrap" TextAlignment="Center" Visibility="Collapsed" />
+                </Grid>
+            </Grid>
+        </Border>
+
+        <!-- ===== 设置抽屉（右滑出） ===== -->
+        <Border x:Name="SettingsDrawer" Width="360" HorizontalAlignment="Right" VerticalAlignment="Stretch"
+                Margin="0,48,0,0" Style="{StaticResource DrawerBorder}" Visibility="Collapsed"
+                Loaded="OnGlassLoaded">
+            <ScrollViewer Padding="14,12">
+                <StackPanel Spacing="14">
+                    <TextBlock Text="设置" Style="{StaticResource KpiLabel}" />
+                    <StackPanel Spacing="8">
+                        <TextBlock Text="播放" Style="{StaticResource KpiLabel}" />
+                        <TextBlock Text="缓冲档位" Style="{StaticResource KpiLabel}" />
+                        <StackPanel x:Name="SegBufTier" Orientation="Horizontal" Spacing="6" />
+                        <TextBlock Text="默认画质" Style="{StaticResource KpiLabel}" />
+                        <StackPanel x:Name="SegQuality" Orientation="Horizontal" Spacing="6" />
+                    </StackPanel>
+                    <StackPanel Spacing="8">
+                        <TextBlock Text="频道" Style="{StaticResource KpiLabel}" />
+                        <TextBlock Text="防快切闸（次/分钟，仅接线限流）" Style="{StaticResource KpiLabel}" />
+                        <StackPanel x:Name="SegCap" Orientation="Horizontal" Spacing="6" />
+                    </StackPanel>
+                    <StackPanel Spacing="8">
+                        <TextBlock Text="后台调度（统一队列）" Style="{StaticResource KpiLabel}" />
+                        <TextBlock Text="探活道饥饿阈值" Style="{StaticResource KpiLabel}" />
+                        <StackPanel x:Name="SegProbeHunger" Orientation="Horizontal" Spacing="6" />
+                        <TextBlock Text="预热/订阅道饥饿阈值" Style="{StaticResource KpiLabel}" />
+                        <StackPanel x:Name="SegPreheatHunger" Orientation="Horizontal" Spacing="6" />
+                    </StackPanel>
+                    <StackPanel Spacing="8">
+                        <TextBlock Text="外观" Style="{StaticResource KpiLabel}" />
+                        <TextBlock Text="主题" Style="{StaticResource KpiLabel}" />
+                        <!-- 主题/字号档（PC对齐批⑤）：墨=浅底夜=深底；显式字号资源处不随档（回报已标注） -->
+                        <StackPanel x:Name="SegTheme" Orientation="Horizontal" Spacing="6" />
+                        <TextBlock Text="字号" Style="{StaticResource KpiLabel}" />
+                        <StackPanel x:Name="SegFont" Orientation="Horizontal" Spacing="6" />
+                    </StackPanel>
+                    <StackPanel Spacing="8">
+                        <TextBlock Text="通用" Style="{StaticResource KpiLabel}" />
+                        <ToggleSwitch x:Name="SwAutostart" Header="开机自启动" Toggled="OnAutostartToggled" />
+                        <!-- 预检开关（PC对齐批⑱）：对齐电视版口径（precheck_enabled，默认开）；文案精简令 2026-12-04：括号提示删 -->
+                        <ToggleSwitch x:Name="SwPrecheck" Header="换台预检" Toggled="OnPrecheckToggled" />
+                        <!-- 源订阅开关（PC对齐批 2026-12-04，老板令「差的东西盘清楚补上」）：对齐手机/电视口径
+                             （sub_enabled，默认开），管订阅源收录刷新；后台调度与开关同批补齐 -->
+                        <ToggleSwitch x:Name="SwSub" Header="源订阅（自动收录公开源）" Toggled="OnSubToggled" />
+                        <!-- 音画质增强（Win 端 AI 落地批 2026-12-04，老板令「Win端也要全面对齐上云」）：
+                             对齐手机/电视版口径（aura_enabled，默认开）；文案精简令 2026-12-04：括号提示删 -->
+                        <ToggleSwitch x:Name="SwAura" Header="音画质增强" Toggled="OnAuraToggled" />
+                        <!-- 多源叠加加速（定稿条 1，老板 2026-12-03 拍板；PC 端对齐批）：即时生效不打断播放，
+                             关=回单链路；双通道=网线主路+WiFi 辅路（NetAssist 按水位档出手/退下）；
+                             文案精简令 2026-12-04：括号提示删 -->
+                        <ToggleSwitch x:Name="SwBoost" Header="多源叠加加速" Toggled="OnBoostToggled" />
+                    </StackPanel>
+                    <StackPanel Spacing="8">
+                        <TextBlock Text="关于" Style="{StaticResource KpiLabel}" />
+                        <TextBlock Text="TaoLive 新一代 · Win 端 1.0.0" FontSize="{StaticResource SizeCaption}" Foreground="{StaticResource Ink2Brush}" />
+                        <!-- 检查更新（PC对齐批⑮）：占位口径「已是最新」 -->
+                        <Button x:Name="BtnCheckUpdate" Style="{StaticResource GhostButton}"
+                                Content="检查更新" Click="OnCheckUpdate" />
+                    </StackPanel>
+                </StackPanel>
+            </ScrollViewer>
+        </Border>
+
+        <!-- ===== 画中画宿主（PC对齐批⑬：舞台 + 迷你操作条 退出/静音/换台，同流续播） ===== -->
+        <Grid x:Name="PipHost" Width="288" Height="162" HorizontalAlignment="Right" VerticalAlignment="Bottom"
+              Margin="0,0,16,84" Visibility="Collapsed">
+            <Border x:Name="PipStageHost" CornerRadius="8" BorderBrush="{StaticResource LineBrush}"
+                    BorderThickness="1" />
+            <StackPanel Orientation="Horizontal" Spacing="6" HorizontalAlignment="Right"
+                        VerticalAlignment="Bottom" Margin="0,0,6,6">
+                <Button x:Name="PipExit" Style="{StaticResource GhostButton}" Content="退出" Click="OnPipExit" />
+                <Button x:Name="PipMute" Style="{StaticResource GhostButton}" Content="静音" Click="OnPipMute" />
+                <Button x:Name="PipNext" Style="{StaticResource GhostButton}" Content="换台" Click="OnPipNext" />
+            </StackPanel>
+        </Grid>
+
+        <!-- ===== 快捷键面板 ===== -->
+        <Border x:Name="ShortcutPanel" HorizontalAlignment="Center" VerticalAlignment="Center"
+                Style="{StaticResource DrawerBorder}" Visibility="Collapsed" Width="360">
+            <StackPanel Padding="16,14" Spacing="6">
+                <TextBlock Text="快捷键" Style="{StaticResource KpiLabel}" />
+                <TextBlock FontSize="{StaticResource SizeCaption}" Foreground="{ThemeResource Ink2Brush}"
+                           TextWrapping="Wrap"
+                           Text="Space 暂停/继续 · ↑↓ 音量 · ←→ 换台 · 数字直达 · F 全屏 · M 静音 · P 画中画 · / 呼出总览 · Esc 关闭 · ? 本面板" />
+                <Button Style="{StaticResource GhostButton}" Content="关闭" Click="OnCloseShortcutPanel" />
+            </StackPanel>
+        </Border>
+
+        <!-- ===== 诊断面板（PC对齐批⑰）：内核水位/会话状态/双通道/最近错误环形账 ===== -->
+        <Border x:Name="DiagPanel" HorizontalAlignment="Center" VerticalAlignment="Center"
+                Style="{StaticResource DrawerBorder}" Visibility="Collapsed" Width="420">
+            <StackPanel Padding="16,14" Spacing="6">
+                <TextBlock Text="诊断" Style="{StaticResource KpiLabel}" />
+                <TextBlock x:Name="DiagText" FontSize="{StaticResource SizeCaption}"
+                           Foreground="{StaticResource Ink2Brush}" TextWrapping="Wrap" Text="—" />
+                <Button Style="{StaticResource GhostButton}" Content="关闭" Click="OnCloseDiag" />
+            </StackPanel>
+        </Border>
+    </Grid>
+</Window>

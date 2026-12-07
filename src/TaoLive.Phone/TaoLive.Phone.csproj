@@ -1,0 +1,59 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0-android36.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <!-- 独立安装令（2026-12-07 老板令）：AI 版与常规版分开、可共存安装；AI 版软件名=TaoLiveAI。包名独立 com.taolive.ai，与常规版 com.taolive.phone 互不覆盖 -->
+    <ApplicationId>com.taolive.ai</ApplicationId>
+    <!-- AI 版基线纠偏批（2026-12-03 老板令「拿历史版本去做」）：以 vc26 为基线续号 vc27，AI 增强 + 全开关默认开 -->
+    <ApplicationVersion>28</ApplicationVersion>
+    <ApplicationDisplayVersion>2.1</ApplicationDisplayVersion>
+    <AndroidApplication>true</AndroidApplication>
+    <SupportedOSPlatformVersion>24</SupportedOSPlatformVersion>
+    <_ExtraTrimmerArgs Condition="'$(Configuration)' == 'Release'">--action copy System.Collections --action copy System.Collections.Concurrent --action copy System.Collections.NonGeneric --action copy System.Collections.Specialized --action copy System.ComponentModel.TypeConverter --action copy System.Diagnostics.DiagnosticSource --action copy System.Diagnostics.Process --action copy System.IO.FileSystem.DriveInfo --action copy System.Linq --action copy System.Net.Http --action copy System.Net.HttpListener --action copy System.Net.NameResolution --action copy System.Net.Primitives --action copy System.Net.Requests --action copy System.Net.Security --action copy System.Net.WebProxy --action copy System.Private.Uri --action copy System.Private.Xml.Linq --action copy System.Security.Claims --action copy System.Security.Cryptography --action copy System.Text.Encodings.Web --action copy System.Text.Json --action copy System.Text.RegularExpressions --action copy System.Threading.Channels --action copy System.Runtime.Numerics</_ExtraTrimmerArgs>
+    <!-- 双64内核（老板令 2026-12-04「手机是双64内核」）：arm64 真机 + x64 模拟器/云机，两路 64 位 ABI 随包 -->
+    <RuntimeIdentifiers>android-arm64</RuntimeIdentifiers>
+    <!-- 签名链纪律：道系安卓实包统一 C1 证书链（2026-11-07 总监抽查回灌）。缺此块 CI 用随机调试钥，
+         与既有签名不同 → 老版卸不掉、新版装不上 → 桌面双图标（老板真机 2026-11-15 反馈根因之二） -->
+    <AndroidKeyStore>True</AndroidKeyStore>
+    <AndroidSigningKeyStore>..\..\keystore\debug.keystore</AndroidSigningKeyStore>
+    <AndroidSigningKeyStorePass>android</AndroidSigningKeyStorePass>
+    <AndroidSigningStorePass>android</AndroidSigningStorePass>
+    <AndroidSigningKeyAlias>androiddebugkey</AndroidSigningKeyAlias>
+    <AndroidSigningKeyPass>android</AndroidSigningKeyPass>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="10.0.0" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- AI 版基线纠偏批（2026-12-03 老板令「拿历史版本去做」）：引擎包（含 AI 优化站）随工程移植 -->
+    <ProjectReference Include="../TaoAura.Video/TaoAura.Video.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- AI 模块（分树 2026-12-05）：内核包装+JNI+模型+libtaoai.so 全在 TaoAi 模块内，引用即 AI 版全量；
+         纯 C# 站实现（增强器/判档账）在 TaoAi.Core；常规版分支删除本组引用与 src/TaoAi、src/TaoAi.Core
+         （分树口径：版本特有改动各提交各的分支） -->
+    <ProjectReference Include="../TaoAi/TaoAi.csproj" />
+    <ProjectReference Include="../TaoAi.Core/TaoAi.Core.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- 界面层只挂适配层（Shim）、组合根（App）与安卓内核；
+         DisableTransitiveProjectReferences 断开 App 的新底层传递引用，
+         避免旧命名空间（TaoLive.Session 等）与新底层同名类型二义 -->
+    <ProjectReference Include="../TaoLive.Shim/TaoLive.Shim.csproj" />
+    <ProjectReference Include="../TaoLive.Players/TaoLive.Players.csproj" />
+    <ProjectReference Include="../TaoLive.App/TaoLive.App.csproj" />
+    <ProjectReference Include="../TaoLive.Services/TaoLive.Services.csproj" />
+    <ProjectReference Include="../TaoLive.Session/TaoLive.Session.csproj" />
+    <ProjectReference Include="../TaoLive.Data/TaoLive.Data.csproj" />
+    <ProjectReference Include="../TaoLive.Kernel.Android/TaoLive.Kernel.Android.csproj" />
+    <ProjectReference Include="../TaoLive.Contracts/TaoLive.Contracts.csproj" />
+    <ProjectReference Include="../TaoLive.Playback/TaoLive.Playback.csproj" />
+  </ItemGroup>
+  <PropertyGroup>
+    <DisableTransitiveProjectReferences>true</DisableTransitiveProjectReferences>
+  </PropertyGroup>
+</Project>

@@ -1,0 +1,67 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- TaoLive Win 端壳（WinUI3，黑底框线沉浸式 v5 原型落码）。
+       沙箱不可编译 net10.0-windows/WinUI3：本工程按「落码留真机编译」口径交付。 -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+    <TargetPlatformMinVersion>10.0.18362.0</TargetPlatformMinVersion>
+    <RootNamespace>TaoLive.Win</RootNamespace>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>TaoLive.ico</ApplicationIcon>
+    <UseWinUI>true</UseWinUI>
+    <EnableMsixTooling>true</EnableMsixTooling>
+    <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
+    <SelfContained>true</SelfContained>
+    <Platforms>x64;ARM64</Platforms>
+    <RuntimeIdentifier Condition="'$(Platform)'=='x64'">win-x64</RuntimeIdentifier>
+    <RuntimeIdentifier Condition="'$(Platform)'=='ARM64'">win-arm64</RuntimeIdentifier>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <DefaultLanguage>zh-CN</DefaultLanguage>
+    <!-- 云测实锤（run 47181838955 soak 0xc0000005）：.NET 10 默认 DATAS 动态适配 GC 在 WinUI3 XAML
+         启动阶段 DisconnectUnusedReferenceSources 崩（GC PInvoke 栈，非确定性复现）。
+         禁 DATAS 回落普通工作站 GC，WinUI3 启动路径稳定。 -->
+    <GarbageCollectionAdaptationMode>0</GarbageCollectionAdaptationMode>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.6.250205002" />
+    <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.26100.1742" />
+    <!-- Win2D：抽屉/浮层 GaussianBlur 毛玻璃画刷（v5 透明底+blur16 口径） -->
+    <PackageReference Include="Microsoft.Graphics.Win2D" Version="1.2.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- 窗口/任务栏/资源管理器图标：exe 内嵌 + 运行时 AppWindow.SetIcon 读取部署副本 -->
+    <Content Include="TaoLive.ico" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- AI 版（Win 端对齐手机/电视端，2026-12-04「去找」批）：原生内核 taoai.dll（x64，mingw 交叉编译，
+         ncnn 静态链入）+ 模型资产随包（内核 init 必需三套：int8 超分 / fp32 超分 / RIFE 超帧）。
+         DLL 缺失时调用侧 try/catch 关 AI 站，播放不受影响。 -->
+    <Content Include="native\taoai.dll" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="taoai_models\**" CopyToOutputDirectory="PreserveNewest" />
+    <!-- 轻量档取帧识别（原生取帧批 2026-12-04，老板拍板「开工」）：taoframe.dll（x64，mingw 交叉编译，
+         Media Foundation Source Reader 独立读流通道，与播放管线零共享）+ 内置台标 PNG 252 枚随包。
+         DLL 缺失/加载失败时调用侧关识别站，播放不受影响（taoai 同款口径）。 -->
+    <Content Include="native\taoframe.dll" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="logos\**" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- 界面层只调 L4 契约层接口；内核由端壳注入组合根（App 不引内核工程，端壳引） -->
+    <ProjectReference Include="../TaoLive.App/TaoLive.App.csproj" />
+    <ProjectReference Include="../TaoLive.Contracts/TaoLive.Contracts.csproj" />
+    <ProjectReference Include="../TaoLive.Kernel.Win/TaoLive.Kernel.Win.csproj" />
+    <ProjectReference Include="../TaoLive.Playback/TaoLive.Playback.csproj" />
+    <ProjectReference Include="../TaoAura.Video/TaoAura.Video.csproj" />
+    <!-- AI 站核心库（分树 2026-12-05）：Win 端 AI 站实现（增强器/调速器/判档账）随库引用 -->
+    <ProjectReference Include="../TaoAi.Core/TaoAi.Core.csproj" />
+  </ItemGroup>
+
+</Project>

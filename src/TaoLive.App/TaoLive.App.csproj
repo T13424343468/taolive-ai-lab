@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="10.0.0" />
+  </ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="BuiltinBackupSeed.json" />
+    <EmbeddedResource Include="BuiltinAuditSeed1203.json" />
+    <EmbeddedResource Include="BuiltinAuditSeed1203b.json" />
+    <EmbeddedResource Include="Resources/prebuilt_taolive.db" Condition="Exists('Resources/prebuilt_taolive.db')" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../TaoLive.Shim/TaoLive.Shim.csproj" />
+    <ProjectReference Include="../TaoLive.Contracts/TaoLive.Contracts.csproj" />
+    <ProjectReference Include="../TaoLive.Data/TaoLive.Data.csproj" />
+    <ProjectReference Include="../TaoLive.Services/TaoLive.Services.csproj" />
+    <ProjectReference Include="../TaoLive.Session/TaoLive.Session.csproj" />
+    <ProjectReference Include="../TaoLive.Playback/TaoLive.Playback.csproj" />
+  </ItemGroup>
+</Project>

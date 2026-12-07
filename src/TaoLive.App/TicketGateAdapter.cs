@@ -1,0 +1,61 @@
+using TaoLive.Contracts;
+
+namespace TaoLive.App;
+
+/// <summary>
+/// 取票闸适配（vc8 主链切换致命项，对账清单#1）：L3 装载路径接取票供给侧——
+/// 央视频 cKey / 浙江 / 贵州 / 上海 / 内蒙古 / 广西 / 江苏 取票协议与坏票轮换账全在供给侧
+/// （WebTicketDesk，签名算法逐字口径），本适配只做契约桥：SourceInfo+ticket_kind 字符串 → 端点模型。
+/// </summary>
+public sealed class TicketGateAdapter : ITicketGate
+{
+    private readonly global::TaoLive.Catalog.TicketResolver _resolver;
+    private readonly IChannelRepository _channels;
+    private readonly System.Collections.Generic.Dictionary<long, string> _nameCache = new();
+    private readonly object _nameLock = new();
+
+    public TicketGateAdapter(global::TaoLive.Catalog.TicketResolver resolver, IChannelRepository channels)
+    {
+        _resolver = resolver;
+        _channels = channels;
+    }
+
+    /// <summary>洗过指纹的普通浏览器 UA（App 全局统一出口，自报家门的旧常量已清除）。</summary>
+    public string FallbackUserAgent => global::TaoLive.Catalog.TicketResolver.ClientUserAgent;
+
+    public async Task<string?> ResolveAsync(SourceInfo source, long channelId, CancellationToken ct)
+    {
+        // 直连端点原样放行（取票方式落在源上，不靠主机名猜）；直连也走供给侧（缓存/退避账统一）
+        var endpoint = new global::TaoLive.Model.SourceEndpoint(
+            source.Url, global::TaoLive.Model.SourceKind.Web, 0, ParseTicketKind(source.TicketKind));
+        return await _resolver.ResolveAsync(endpoint, channelId.ToString(),
+            await ChannelNameOfAsync(channelId, ct).ConfigureAwait(false)).ConfigureAwait(false);
+    }
+
+    /// <summary>坏票轮换：按 playurl 反查端点，作废旧票并重取（清单 403 换新票口径，频控由供给侧自管）。</summary>
+    public Task<string?> ReissueAsync(string failingUrl, CancellationToken ct)
+        => _resolver.ReissueAsync(failingUrl);
+
+    /// <summary>整表源（内蒙古/广西）按频道名定位流，频道名惰性查库缓存。</summary>
+    private async Task<string> ChannelNameOfAsync(long channelId, CancellationToken ct)
+    {
+        lock (_nameLock) { if (_nameCache.TryGetValue(channelId, out var cached)) return cached; }
+        var name = (await _channels.GetByIdAsync(channelId, ct).ConfigureAwait(false))?.Name ?? channelId.ToString();
+        lock (_nameLock) _nameCache[channelId] = name;
+        return name;
+    }
+
+    /// <summary>ticket_kind 字符串 → 端点取票方式枚举（口径见 TicketKindClassifier 注释，未登记按 direct）。</summary>
+    private static global::TaoLive.Model.SourceTicketKind ParseTicketKind(string? kind) => kind?.ToLowerInvariant() switch
+    {
+        "ysp_ckey" => global::TaoLive.Model.SourceTicketKind.YspCkey,
+        "cztv_page" => global::TaoLive.Model.SourceTicketKind.CztvPage,
+        "gzstv_referer" => global::TaoLive.Model.SourceTicketKind.GzstvReferer,
+        "kankan_sign" => global::TaoLive.Model.SourceTicketKind.KankanSign,
+        "nmtv_table" => global::TaoLive.Model.SourceTicketKind.NmtvTable,
+        "gxtv_table" => global::TaoLive.Model.SourceTicketKind.GxtvTable,
+        "jstv_sign" => global::TaoLive.Model.SourceTicketKind.JstvSign,
+        "pending_fix" => global::TaoLive.Model.SourceTicketKind.PendingFix,
+        _ => global::TaoLive.Model.SourceTicketKind.Direct,
+    };
+}

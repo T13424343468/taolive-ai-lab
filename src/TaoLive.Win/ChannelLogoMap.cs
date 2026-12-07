@@ -1,0 +1,227 @@
+﻿using System;
+using System.Collections.Generic;
+using System.Linq;
+
+namespace TaoLive.Win;
+
+/// <summary>
+/// 内置台标资源映射（B 包第 12 项 v4 同源 78 枚 + 台标清查批新增 17 枚 + 并源批 240 枚 + 归并台标批 32 枚 = 367 枚，
+/// 内容命名清台批（2026-12-03 老板令「全清」）移除 113 枚后 = 252 枚 PNG，零网络依赖真机必现）。
+/// 同流异名去重批（2026-12-03 老板令「留一去重」）：移除战争电影/刘德华电影/功夫电影/河北农民 4 台
+/// （与在留台同一路流，按流判断不按台名；映射与 PNG 同步清零孤）。
+/// 内容命名清台批（2026-12-03 老板令「全清」）：移除剧集/电影/合集等内容命名台 113 台（清单经老板过目拍板），
+/// 映射与 PNG 两端同步清零孤。
+/// 台标清查批（2026-12-02）：17 路新增真台标（贵州系 6/CETV-4/国学/内蒙古系 7/呼和浩特/包头/广西新闻/延边），
+/// 10 路地方台水墨文字标升级为抽帧实裁真台标（图换名不变）。
+/// key = 台名去空格后精确匹配——不用前缀匹配，杜绝「CCTV5+ 误配 CCTV5」一类传染；
+/// 映射外的台返回 null，界面降级为首字占位（与 v4 ChannelLogo 口径一致）。
+/// </summary>
+public static class ChannelLogoMap
+{
+    /// <summary>台名（去空格）→ 台标文件名（logos/ 目录下 PNG，随包 Content 部署）。</summary>
+    private static readonly Dictionary<string, string> Map = new()
+    {
+        ["CCTV1综合"] = "logo_cctv1", ["CCTV2财经"] = "logo_cctv2", ["CCTV3综艺"] = "logo_cctv3",
+        ["CCTV4中文国际"] = "logo_cctv4", ["CCTV5体育"] = "logo_cctv5", ["CCTV5+体育赛事"] = "logo_cctv5plus",
+        ["CCTV6电影"] = "logo_cctv6", ["CCTV7国防军事"] = "logo_cctv7", ["CCTV8电视剧"] = "logo_cctv8",
+        ["CCTV9纪录"] = "logo_cctv9", ["CCTV10科教"] = "logo_cctv10", ["CCTV11戏曲"] = "logo_cctv11",
+        ["CCTV12社会与法"] = "logo_cctv12", ["CCTV13新闻"] = "logo_cctv13", ["CCTV14少儿"] = "logo_cctv14",
+        ["CCTV15音乐"] = "logo_cctv15", ["CCTV16奥林匹克"] = "logo_cctv16", ["CCTV164K"] = "logo_cctv164k",
+        ["CCTV17农业农村"] = "logo_cctv17", ["CCTV4K超高清"] = "logo_cctv4k", ["CCTV8K超高清"] = "logo_cctv8k",
+        ["CGTN"] = "logo_cgtn", ["CGTN法语"] = "logo_cgtn_fayu", ["CGTN俄语"] = "logo_cgtn_eyu",
+        ["CGTN纪录"] = "logo_cgtn_jilu",
+        ["CCTV风云剧场"] = "logo_fengyun_juchang", ["CCTV第一剧场"] = "logo_diyi_juchang",
+        ["CCTV怀旧剧场"] = "logo_huaijiu_juchang",
+        ["北京卫视"] = "logo_beijing_ws", ["江苏卫视"] = "logo_jiangsu_ws", ["东方卫视"] = "logo_dongfang_ws",
+        ["浙江卫视"] = "logo_zhejiang_ws", ["湖南卫视"] = "logo_hunan_ws", ["湖北卫视"] = "logo_hubei_ws",
+        ["广东卫视"] = "logo_guangdong_ws", ["广西卫视"] = "logo_guangxi_ws", ["黑龙江卫视"] = "logo_heilongjiang_ws",
+        ["海南卫视"] = "logo_hainan_ws", ["重庆卫视"] = "logo_chongqing_ws", ["深圳卫视"] = "logo_shenzhen_ws",
+        ["四川卫视"] = "logo_sichuan_ws", ["河南卫视"] = "logo_henan_ws", ["东南卫视"] = "logo_dongnan_ws",
+        ["贵州卫视"] = "logo_guizhou_ws", ["江西卫视"] = "logo_jiangxi_ws", ["辽宁卫视"] = "logo_liaoning_ws",
+        ["安徽卫视"] = "logo_anhui_ws", ["河北卫视"] = "logo_hebei_ws", ["山东卫视"] = "logo_shandong_ws",
+        ["天津卫视"] = "logo_tianjin_ws", ["吉林卫视"] = "logo_jilin_ws", ["陕西卫视"] = "logo_shaanxi_ws",
+        ["宁夏卫视"] = "logo_ningxia_ws", ["内蒙古卫视"] = "logo_neimenggu_ws", ["云南卫视"] = "logo_yunnan_ws",
+        ["山西卫视"] = "logo_shanxi_ws", ["青海卫视"] = "logo_qinghai_ws", ["西藏卫视"] = "logo_xizang_ws",
+        ["新疆卫视"] = "logo_xinjiang_ws",
+        ["CETV1"] = "logo_cetv1", ["钱江都市"] = "logo_qianjiang_dushi",
+        ["浙江经济生活"] = "logo_jingji_shenghuo",
+        // v22 第 16 项：地方台 15 路水墨文字台标（频道简称+水墨底，与整体风格一致；官方 logo 后续可换）
+        ["七台河新闻综合"] = "logo_qitaihe_xwzh", ["万荣综合"] = "logo_wanrong",
+        ["上虞新闻综合"] = "logo_shangyu", ["东丰综合"] = "logo_dongfeng",
+        ["东莞新闻综合"] = "logo_dongguan", ["乐至综合"] = "logo_lezhi",
+        ["伊犁经济法制"] = "logo_yili", ["清河经济综艺"] = "logo_qinghe",
+        ["烟台经济科技"] = "logo_yantai", ["苏州社会经济"] = "logo_suzhou",
+        ["东阳影视生活"] = "logo_dongyang", ["南宁影视娱乐"] = "logo_nanning",
+        ["哈尔滨影视"] = "logo_haerbin", ["甘肃经济"] = "logo_gansu_jj", ["福建经济"] = "logo_fujian_jj",
+        // 台标清查批（2026-12-02）：抽帧实裁真台标新增 17 路
+        ["贵州公共"] = "logo_guizhou_gonggong", ["影视文艺"] = "logo_yingshi_wenyi",
+        ["大众生活"] = "logo_dazhong_shenghuo", ["贵州-5"] = "logo_shengtai_xiangcun",
+        ["科教健康"] = "logo_kejiao_jiankang", ["贵州移动电视"] = "logo_guizhou_yidong",
+        ["中国教育电视台CETV-4频道"] = "logo_cetv4", ["国学频道"] = "logo_guoxue",
+        ["内蒙古蒙古语卫视"] = "logo_nmg_mengyu_ws", ["少儿频道"] = "logo_nmg_shaoer",
+        ["文体娱乐"] = "logo_nmg_wenti", ["农牧频道"] = "logo_nmg_nongmu",
+        ["内蒙古蒙古语文化频道"] = "logo_nmg_mengyu_wh",
+        ["呼和浩特"] = "logo_hohhot", ["包头"] = "logo_baotou",
+        ["新闻频道"] = "logo_gx_xinwen", ["延边卫视"] = "logo_yanbian_ws",
+        // 并源批（2026-12-03）：老订阅池探源 240 路新台台标（99 枚帧裁实标 + 141 枚水墨文字标；同流异名去重移除 4 台），
+        // 认台口径=帧上台标优先，无台标按订阅名；详见认台账 final_plan.json。
+        ["Arirang"] = "logo_arirang",
+        ["CCTV4K超高清"] = "logo_cctv4k_chao_gao_qing",
+        ["CNA"] = "logo_cna",
+        ["RT Arabic"] = "logo_rtarabic",
+        ["RT Balkan"] = "logo_rtbalkan",
+        ["RT Doc-Русский"] = "logo_rtdoc",
+        ["RT Documentary"] = "logo_rtdocumentary",
+        ["RT Español"] = "logo_rtespaol",
+        ["RT Français"] = "logo_rtfranais",
+        ["Trace Sports"] = "logo_tracesports",
+        ["Wild Earth"] = "logo_wildearth",
+        ["WionNews"] = "logo_wionnews",
+        ["上虞文化影院"] = "logo_shang_yu_wen_hua_ying_yuan",
+        ["上虞新商都"] = "logo_shang_yu_xin_shang_dou",
+        ["之江纪录"] = "logo_zhi_jiang_ji_lu",
+        ["云南都市"] = "logo_yun_nan_du_shi",
+        ["云和新闻综合"] = "logo_yun_he_xin_wen_zong_he",
+        ["云霄综合"] = "logo_yun_xiao_zong_he",
+        ["井研综合"] = "logo_jing_yan_zong_he",
+        ["人间卫视"] = "logo_ren_jian_wei_shi",
+        ["任丘综合"] = "logo_ren_qiu_zong_he",
+        ["余姚姚江文化"] = "logo_yu_yao_yao_jiang_wen_hua",
+        ["余姚新闻综合"] = "logo_yu_yao_xin_wen_zong_he",
+        ["余杭未来E"] = "logo_yu_hang_wei_lai_e",
+        ["余杭综合"] = "logo_yu_hang_zong_he",
+        ["兰溪新闻综合"] = "logo_lan_xi_xin_wen_zong_he",
+        ["兴隆综合"] = "logo_xing_long_zong_he",
+        ["兵团五师双河新闻综合"] = "logo_bing_tuan_wu_shi_shuang_he_xin_wen_zong_he",
+        ["凤凰中文"] = "logo_feng_huang_zhong_wen",
+        ["凤凰资讯"] = "logo_feng_huang_zi_xun",
+        ["凤凰香港"] = "logo_feng_huang_xiang_gang",
+        ["剑阁综合"] = "logo_jian_ge_zong_he",
+        ["南京教科"] = "logo_nan_jing_jiao_ke",
+        ["南京新闻综合"] = "logo_nan_jing_xin_wen_zong_he",
+        ["南国都市"] = "logo_nan_guo_du_shi",
+        ["南宁文旅生活"] = "logo_nan_ning_wen_lv_sheng_huo",
+        ["台视新闻"] = "logo_tai_shi_xin_wen",
+        ["名山综合"] = "logo_ming_shan_zong_he",
+        ["哈尔滨新闻综合"] = "logo_ha_er_bin_xin_wen_zong_he",
+        ["哈尔滨生活"] = "logo_ha_er_bin_sheng_huo",
+        ["哈尔滨都市咨询"] = "logo_ha_er_bin_du_shi_zi_xun",
+        ["嘉兴新闻综合"] = "logo_jia_xing_xin_wen_zong_he",
+        ["固镇新闻"] = "logo_gu_zhen_xin_wen",
+        ["太谷新闻综合"] = "logo_tai_gu_xin_wen_zong_he",
+        ["夹江新闻综合"] = "logo_jia_jiang_xin_wen_zong_he",
+        ["常熟民生"] = "logo_chang_shu_min_sheng",
+        ["平泉综合"] = "logo_ping_quan_zong_he",
+        ["平湖新闻综合"] = "logo_ping_hu_xin_wen_zong_he",
+        ["平遥新闻综合"] = "logo_ping_yao_xin_wen_zong_he",
+        ["广元综合"] = "logo_guang_yuan_zong_he",
+        ["广安公共"] = "logo_guang_an_gong_gong",
+        ["广州新闻"] = "logo_guang_zhou_xin_wen",
+        ["广州综合"] = "logo_guang_zhou_zong_he",
+        ["广德生活"] = "logo_guang_de_sheng_huo",
+        ["庆元新闻综合"] = "logo_qing_yuan_xin_wen_zong_he",
+        ["开化国家公园"] = "logo_kai_hua_guo_jia_gong_yuan",
+        ["开化新闻综合"] = "logo_kai_hua_xin_wen_zong_he",
+        ["怀仁综合"] = "logo_huai_ren_zong_he",
+        ["文成综合"] = "logo_wen_cheng_zong_he",
+        ["新昌新闻综合"] = "logo_xin_chang_xin_wen_zong_he",
+        ["新昌生活"] = "logo_xin_chang_sheng_huo",
+        ["新野综合"] = "logo_xin_ye_zong_he",
+        ["新闻综合"] = "logo_xin_wen_zong_he",
+        ["旺苍新闻综合"] = "logo_wang_cang_xin_wen_zong_he",
+        ["昌黎综合"] = "logo_chang_li_zong_he",
+        ["普陀电视台"] = "logo_pu_tuo_dian_shi_tai",
+        ["朝天综合"] = "logo_chao_tian_zong_he",
+        ["松阳综合"] = "logo_song_yang_zong_he",
+        ["梨园"] = "logo_li_yuan",
+        ["武义新闻综合"] = "logo_wu_yi_xin_wen_zong_he",
+        ["永嘉新闻综合"] = "logo_yong_jia_xin_wen_zong_he",
+        ["永城综合"] = "logo_yong_cheng_zong_he",
+        ["江夏新闻综合"] = "logo_jiang_xia_xin_wen_zong_he",
+        ["汶川新闻综合"] = "logo_wen_chuan_xin_wen_zong_he",
+        ["河北4K"] = "logo_he_bei_4k",
+        ["泸县新闻综合"] = "logo_lu_xian_xin_wen_zong_he",
+        ["洞头综合"] = "logo_dong_tou_zong_he",
+        ["浙江休闲台"] = "logo_zhe_jiang_xiu_xian_tai",
+        ["浙江公共新闻"] = "logo_zhe_jiang_gong_gong_xin_wen",
+        ["浙江国际"] = "logo_zhe_jiang_guo_ji",
+        ["浙江少儿"] = "logo_zhe_jiang_shao_er",
+        ["浙江教科影视"] = "logo_zhe_jiang_jiao_ke_ying_shi",
+        ["浙江民生"] = "logo_zhe_jiang_min_sheng",
+        ["海宁新闻综合"] = "logo_hai_ning_xin_wen_zong_he",
+        ["港台电视31"] = "logo_gang_tai_dian_shi_31",
+        ["港台电视32"] = "logo_gang_tai_dian_shi_32",
+        ["湖州公共民生"] = "logo_hu_zhou_gong_gong_min_sheng",
+        ["湖州文化娱乐"] = "logo_hu_zhou_wen_hua_yu_le",
+        ["湖州新闻综合"] = "logo_hu_zhou_xin_wen_zong_he",
+        ["滦平新闻"] = "logo_luan_ping_xin_wen",
+        ["玛纳斯综合"] = "logo_ma_na_si_zong_he",
+        ["环球电视"] = "logo_huan_qiu_dian_shi",
+        ["甘孜综合"] = "logo_gan_zi_zong_he",
+        ["番禺综合"] = "logo_pan_yu_zong_he",
+        ["福州生活"] = "logo_fu_zhou_sheng_huo",
+        ["缙云新闻综合"] = "logo_jin_yun_xin_wen_zong_he",
+        ["耀才财经"] = "logo_yao_cai_cai_jing",
+        ["苏州4K"] = "logo_su_zhou_4k",
+        ["苏州文化生活"] = "logo_su_zhou_wen_hua_sheng_huo",
+        ["苏州新闻综合"] = "logo_su_zhou_xin_wen_zong_he",
+        ["苏州生活资讯"] = "logo_su_zhou_sheng_huo_zi_xun",
+        ["荆门新闻综合"] = "logo_jing_men_xin_wen_zong_he",
+        ["荥经综合"] = "logo_xing_jing_zong_he",
+        ["荥阳综合"] = "logo_xing_yang_zong_he",
+        ["萧山生活"] = "logo_xiao_shan_sheng_huo",
+        ["萧山综合"] = "logo_xiao_shan_zong_he",
+        ["衢江新闻综合"] = "logo_qu_jiang_xin_wen_zong_he",
+        ["诸暨新闻综合"] = "logo_zhu_ji_xin_wen_zong_he",
+        ["象山新闻综合"] = "logo_xiang_shan_xin_wen_zong_he",
+        ["辽宁影视剧"] = "logo_liao_ning_ying_shi_ju",
+        ["邢台生活"] = "logo_xing_tai_sheng_huo",
+        ["邢台综合"] = "logo_xing_tai_zong_he",
+        ["邯郸公共频道"] = "logo_han_dan_gong_gong_pin_dao",
+        ["邯郸新闻"] = "logo_han_dan_xin_wen",
+        ["邯郸科技教育"] = "logo_han_dan_ke_ji_jiao_yu",
+        ["金川乡村"] = "logo_jin_chuan_xiang_cun",
+        ["金川新闻综合"] = "logo_jin_chuan_xin_wen_zong_he",
+        ["铜梁综合"] = "logo_tong_liang_zong_he",
+        ["镇江二套社会民生"] = "logo_zhen_jiang_er_tao_she_hui_min_sheng",
+        ["镇江新闻综合"] = "logo_zhen_jiang_xin_wen_zong_he",
+        ["长子综合"] = "logo_zhang_zi_zong_he",
+        ["雅安新闻综合"] = "logo_ya_an_xin_wen_zong_he",
+        ["青川综合"] = "logo_qing_chuan_zong_he",
+        ["青田电视台"] = "logo_qing_tian_dian_shi_tai",
+        ["龙泉新闻综合"] = "logo_long_quan_xin_wen_zong_he",
+        ["龙游新闻综合"] = "logo_long_you_xin_wen_zong_he",
+        // 归并台标批（2026-12-03）：57 条可用源落库配套，32 路缺标台补齐：23 枚抽帧实裁贴底 + 9 枚绘制标（CCTV 系 5 + 海外台/地方台文字标 4）。
+        ["CCTV+1"] = "logo_cctv_jia1", ["CCTV+2"] = "logo_cctv_jia2",
+        ["CCTV高尔夫网球"] = "logo_cctv_golf_tennis", ["CCTV台球"] = "logo_cctv_taiqiu",
+        ["CCTV文化精品"] = "logo_cctv_wenhua_jingpin", ["CCTV兵器科技"] = "logo_cctv_bingqi",
+        ["CCTV女子时尚"] = "logo_cctv_nvsheng_shishang", ["CCTV卫生健康"] = "logo_cctv_weisheng_jiankang",
+        ["CCTV世界地理"] = "logo_cctv_shijie_dili", ["CCTV风云足球"] = "logo_fengyun_zuqiu",
+        ["CCTV风云音乐"] = "logo_fengyun_yinyue",
+        ["白城综合"] = "logo_baicheng", ["潮州公共"] = "logo_chaozhou_minsheng",
+        ["赤峰新闻综合"] = "logo_chifeng", ["楚雄新闻"] = "logo_chuxiong",
+        ["广西综艺旅游"] = "logo_guangxi_zy", ["湖南经视"] = "logo_hunan_jingshi",
+        ["康巴卫视"] = "logo_kangba_ws", ["兰州文化旅游"] = "logo_lanzhou_wenlv",
+        ["兰州新闻综合"] = "logo_lanzhou_news", ["四平综合"] = "logo_siping",
+        ["新疆8套"] = "logo_xinjiang_ribbon", ["西藏汉语"] = "logo_xizang_hanyu",
+        ["西藏藏语"] = "logo_xizang_zangyu", ["延边综合"] = "logo_ybtv",
+        ["宜昌旅游生活"] = "logo_yichang_lvyou", ["宜昌综合"] = "logo_yichang_zonghe",
+        ["BreadTV"] = "logo_bread_tv", ["AngelTVChinese"] = "logo_angel_tv",
+        ["ABNChina"] = "logo_abn_china", ["VoATVChina"] = "logo_voa",
+        ["TVBRICSChinese"] = "logo_brics",
+    };
+
+    /// <summary>台名（内部已做去空格）→ 台标文件路径；无内置台标返回 null。</summary>
+    public static string? ResourceName(string channelName)
+    {
+        var key = channelName?.Replace(" ", "") ?? "";
+        return Map.TryGetValue(key, out var res) ? $"logos/{res}.png" : null;
+    }
+
+    /// <summary>映射表条数（与搬运的 367 枚 PNG 一一对应，同流异名去重后口径）。</summary>
+    public static int Count => Map.Count;
+
+    /// <summary>全量枚举（轻量档取帧批 2026-12-04）：台名 + 台标文件路径（logos/*.png），供取帧识别建模板库。</summary>
+    public static IEnumerable<KeyValuePair<string, string>> AllLogos() =>
+        Map.Select(kv => new KeyValuePair<string, string>(kv.Key, $"logos/{kv.Value}.png"));
+}

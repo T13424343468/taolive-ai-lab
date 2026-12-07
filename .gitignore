@@ -1,0 +1,6 @@
+.nfs*
+*.db-shm
+*.db-wal
+
+dist/
+.tmp-*.py

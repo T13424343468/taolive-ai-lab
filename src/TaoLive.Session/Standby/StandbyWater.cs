@@ -1,0 +1,573 @@
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using TaoLive.Contracts;
+
+namespace TaoLive.Session.Standby;
+
+/// <summary>分片抓取口（测试注入）：GET 全文返回字节；失败抛异常。生产走 HTTP，测试注入假账。</summary>
+public delegate Task<byte[]> SegmentFetcher(Uri url, IReadOnlyDictionary<string, string>? headers, CancellationToken ct);
+
+/// <summary>
+/// 热备攒水器（三备铁律 3「热备只攒水不解码」）：纯网络活，维持直播窗口缓冲，不占解码器。
+/// - HLS：清单轮询 + 分片下载环形缓冲 + 水位账 + 追直播头 + 死亡判定（连续 3 败）；
+///   本地水服务（127.0.0.1 缓存反代 + 清单改写），换屏时内核直接装载 ProxyUrl，存水整包喂入（老板令「第一时间灌」）。
+/// - 非 HLS 直连流：只探活无水（ProxyUrl=null，WaterMs 恒 0）。
+/// - 水位旋钮对齐主路（铁律 7）：就绪线=主路起播水位，不另设独立线（废 vc160 刀③ 7 秒线）。
+/// </summary>
+public sealed class StandbyWater : IAsyncDisposable
+{
+    /// <summary>死亡判定：连续抓取失败达此数判死（方案档：连续 3 败）。</summary>
+    public const int DeathStreakCap = 3;
+    /// <summary>追直播头：缓冲尾落后直播头超过此分片数即弃旧账跳边（铁律 10）。</summary>
+    public const int ChaseLagSegments = 6;
+    /// <summary>喂水窗口出厂值（毫秒）：起播位置=直播头减窗口长，留安全余量不贴头（拍板 B）。</summary>
+    public const long DefaultFeedWindowMs = 8_000;
+    /// <summary>喂水窗口下限（毫秒）：低于此值贴头易反复缓冲，不再收窄。</summary>
+    public const long MinFeedWindowMs = 4_000;
+    /// <summary>喂水窗口上限（毫秒）：攒水 24MB 口径内安全值，超出部分起播对不齐。</summary>
+    public const long MaxFeedWindowMs = 12_000;
+
+    private readonly SourceInfo _source;
+    private readonly SegmentFetcher _fetcher;
+    private readonly TimeProvider _clock;
+    private readonly StandbyWaterOptions _options;
+    private readonly CancellationTokenSource _cts = new();
+    private readonly object _lock = new();
+    private readonly Queue<BufferedSegment> _buffer = new();
+    private readonly Dictionary<string, byte[]> _segmentBytes = new(StringComparer.Ordinal);    // 环形缓冲字节账（按代理 id）
+    private readonly Dictionary<string, string> _originByProxyId = new(StringComparer.Ordinal); // 代理 id → 原始分片地址
+    private readonly Dictionary<string, byte[]> _keyCache = new(StringComparer.Ordinal);        // 加密流密钥按需拉取缓存
+    private Task? _loop;
+    private HttpListener? _listener;
+    private int _port;
+    private long _waterMs;
+    private long _bufferedBytes;
+    private int _proxySeq;
+    private int _failStreak;
+    private bool _ready;
+    private bool _dead;
+    private bool _disposed;
+    private string? _lastManifestBody;
+    private string? _lastKeyLine;                       // 最近清单里的加密头（喂水清单重建用，改写指向本地）
+    private int _targetDurationSec;                     // 喂水清单 TARGETDURATION（见过的最大分片秒数）
+    private readonly List<BufferedSegment> _window = new();  // 喂水滑动窗口（拍板 B）：暴露给内核的分片账
+    private long _mediaSequence;                        // 喂水清单 MEDIA-SEQUENCE（窗口头淘汰递增）
+    private long _feedWindowMs = DefaultFeedWindowMs;   // 喂水窗口毫秒（换屏前由会话层按旧播放深度对齐）
+    private long _alignTargetPdtMs;                     // 对帧对准目标（历元毫秒，对帧精度批）：0=未设；窗口头裁剪基准
+
+    /// <summary>窗口头段绝对时刻（历元毫秒；null=窗口空或头段无 PDT 账）。对帧寻位基准（对帧精度批）。</summary>
+    public long? HeadPdtMs
+    {
+        get
+        {
+            lock (_lock)
+            {
+                if (_window.Count == 0 || _window[0].PdtSec is not { } pdt) return null;
+                return (long)(pdt * 1000.0);
+            }
+        }
+    }
+
+    /// <summary>窗口总时长（毫秒）：对帧寻位越界钳制用。</summary>
+    public long WindowDurationMs
+    {
+        get
+        {
+            lock (_lock)
+            {
+                long total = 0;
+                foreach (var seg in _window) total += seg.DurationMs;
+                return total;
+            }
+        }
+    }
+
+    /// <summary>热备源。</summary>
+    public SourceInfo Source => _source;
+    /// <summary>是否 HLS（有水）；false=直连流只探活。</summary>
+    public bool IsWaterCarrier { get; }
+    /// <summary>本地水服务地址（内核换屏装载口）；非 HLS 或未启动为 null。</summary>
+    public string? ProxyUrl { get; private set; }
+    /// <summary>当前水位（毫秒）：缓冲中已取到分片的时长和（真实已取未播口径）。</summary>
+    public long WaterMs => Interlocked.Read(ref _waterMs);
+    /// <summary>就绪：水位达到就绪线（对齐主路起播水位），可喂换屏。</summary>
+    public bool IsReady => Volatile.Read(ref _ready);
+    /// <summary>判死：连续抓取失败达上限。</summary>
+    public bool IsDead => Volatile.Read(ref _dead);
+
+    /// <summary>就绪沿（首次水位达就绪线）：竞速判据输入。</summary>
+    public event EventHandler<StandbyWater>? Ready;
+    /// <summary>死亡沿（连续 3 败）：补位输入。</summary>
+    public event EventHandler<StandbyWater>? Died;
+
+    public StandbyWater(SourceInfo source, SegmentFetcher fetcher, TimeProvider? clock = null,
+        StandbyWaterOptions? options = null)
+    {
+        _source = source;
+        _fetcher = fetcher;
+        _clock = clock ?? TimeProvider.System;
+        _options = options ?? new StandbyWaterOptions();
+        IsWaterCarrier = source.SourceType.Equals(SourceType.Hls, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>启动攒水：HLS 起清单轮询循环与本地水服务；非 HLS 只探活一次（活着即就绪）。</summary>
+    public async Task StartAsync(CancellationToken ct)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (!IsWaterCarrier)
+        {
+            if (await ProbeAliveAsync(ct).ConfigureAwait(false)) MarkReady();
+            else MarkDead("probe_failed");
+            return;
+        }
+        StartProxy();
+        _loop = Task.Run(() => RunLoopAsync(_cts.Token), CancellationToken.None);
+    }
+
+    // ============ 攒水主循环 ============
+
+    private async Task RunLoopAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested && !_dead)
+        {
+            try
+            {
+                await PollManifestAsync(ct).ConfigureAwait(false);
+                Interlocked.Exchange(ref _failStreak, 0);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                var streak = Interlocked.Increment(ref _failStreak);
+                if (streak >= DeathStreakCap)
+                {
+                    MarkDead(ex.Message);
+                    return;
+                }
+            }
+            try { await Task.Delay(TimeSpan.FromMilliseconds(_options.PollIntervalMs), _clock, ct).ConfigureAwait(false); }
+            catch (OperationCanceledException) { return; }
+        }
+    }
+
+    private async Task PollManifestAsync(CancellationToken ct)
+    {
+        var body = await FetchTextAsync(new Uri(_source.Url), ct).ConfigureAwait(false);
+        if (body.Contains("#EXT-X-ENDLIST", StringComparison.Ordinal))
+            throw new InvalidOperationException("standby manifest ended (not live)");
+        _lastManifestBody = body;
+        var baseUri = new Uri(_source.Url);
+        var segments = HlsParser.ParseSegments(body, baseUri);
+        if (segments.Count == 0) return;
+
+        lock (_lock)
+        {
+            // 追直播头（铁律 10）：缓冲尾已滚出最新清单或落后过多→弃旧账跳边，保证随时有新鲜料
+            var lastOrigin = _buffer.Count > 0 ? _buffer.Last().OriginUrl : null;
+            var lastIdx = lastOrigin is null ? -1 : segments.FindIndex(s => s.OriginUrl == lastOrigin);
+            if (_buffer.Count > 0 && (lastIdx < 0 || segments.Count - 1 - lastIdx > ChaseLagSegments))
+                ResetBufferLocked();
+            // 加密头记账（喂水清单重建用）：最近一次清单的 KEY 行原样存，喂水时改写指向本地
+            foreach (var raw in body.Split('\n'))
+            {
+                var line = raw.TrimEnd('\r');
+                if (line.StartsWith("#EXT-X-KEY", StringComparison.Ordinal)) _lastKeyLine = line;
+            }
+            foreach (var seg in segments)
+            {
+                if (_originByProxyId.ContainsValue(seg.OriginUrl)) continue;   // 已在账
+                var proxyId = $"seg{Interlocked.Increment(ref _proxySeq)}";
+                _originByProxyId[proxyId] = seg.OriginUrl;
+                var buffered = new BufferedSegment(proxyId, seg.DurationMs, seg.OriginUrl, seg.PdtSec);
+                _buffer.Enqueue(buffered);
+                AppendWindowLocked(buffered);
+                _options.Library?.NotePdt(seg.OriginUrl, seg.PdtSec, seg.DurationMs);   // 跨源对齐账（定稿条 6）
+            }
+        }
+        await FillBufferAsync(ct).ConfigureAwait(false);
+        UpdateWater();
+        CheckReady();
+    }
+
+    /// <summary>喂水窗口入账+裁剪（拍板 B）：窗口暴露给内核，超窗从头淘汰并递增 MEDIA-SEQUENCE，
+    /// 起播位置恒=直播头减窗口长，对帧位置可控。</summary>
+    private void AppendWindowLocked(BufferedSegment seg)
+    {
+        _window.Add(seg);
+        var secs = (int)Math.Ceiling(seg.DurationMs / 1000.0);
+        if (secs > _targetDurationSec) _targetDurationSec = secs;
+        long total = 0;
+        for (var i = 0; i < _window.Count; i++) total += _window[i].DurationMs;
+        while (_window.Count > 1 && total - _window[0].DurationMs >= _feedWindowMs)
+        {
+            total -= _window[0].DurationMs;
+            _window.RemoveAt(0);
+            _mediaSequence++;
+        }
+    }
+
+    /// <summary>按序抓分片入环形缓冲：字节顶到上限即停（有多少灌多少，全速不设慢速档——老板令 21:52）。</summary>
+    private async Task FillBufferAsync(CancellationToken ct)
+    {
+        List<BufferedSegment> pending;
+        lock (_lock)
+            pending = _buffer.Where(b => !_segmentBytes.ContainsKey(b.ProxyId)).ToList();
+        foreach (var seg in pending)
+        {
+            long buffered;
+            lock (_lock) buffered = _bufferedBytes;
+            if (buffered >= _options.MaxBufferBytes) break;
+            ct.ThrowIfCancellationRequested();
+            var data = await _fetcher(new Uri(seg.OriginUrl), StandbyWater.ParseHeaders(_source.Headers), ct)
+                .ConfigureAwait(false);
+            _options.Library?.Deposit(seg.OriginUrl, data, seg.DurationMs, seg.PdtSec);   // 共享段库（定稿条 6）：备道进水喂主画面
+            lock (_lock)
+            {
+                if (!_segmentBytes.TryAdd(seg.ProxyId, data)) continue;
+                _bufferedBytes += data.Length;
+                EvictOldestLocked();
+            }
+        }
+    }
+
+    /// <summary>环形缓冲淘汰：字节超限从最旧开始逐出（逐出段内核要时走按需拉取兜底）。</summary>
+    private void EvictOldestLocked()
+    {
+        while (_bufferedBytes > _options.MaxBufferBytes && _buffer.Count > 0)
+        {
+            var oldest = _buffer.Peek();
+            if (!_segmentBytes.ContainsKey(oldest.ProxyId)) { _buffer.Dequeue(); continue; }
+            _bufferedBytes -= _segmentBytes[oldest.ProxyId].Length;
+            _segmentBytes.Remove(oldest.ProxyId);
+            _buffer.Dequeue();
+        }
+    }
+
+    private void UpdateWater()
+    {
+        lock (_lock)
+        {
+            var water = _buffer.Where(b => _segmentBytes.ContainsKey(b.ProxyId)).Sum(b => b.DurationMs);
+            Interlocked.Exchange(ref _waterMs, water);
+        }
+    }
+
+    private void CheckReady()
+    {
+        if (Volatile.Read(ref _ready)) return;
+        if (WaterMs >= _options.ReadyWaterMs) MarkReady();
+    }
+
+    private void MarkReady()
+    {
+        Volatile.Write(ref _ready, true);
+        try { Ready?.Invoke(this, this); } catch { /* 通知失败不拖垮攒水 */ }
+    }
+
+    private void MarkDead(string reason)
+    {
+        Volatile.Write(ref _dead, true);
+        try { Died?.Invoke(this, this); } catch { /* 通知失败不拖垮攒水 */ }
+    }
+
+    private void ResetBufferLocked()
+    {
+        _buffer.Clear();
+        _segmentBytes.Clear();
+        _bufferedBytes = 0;
+        _window.Clear();            // 喂水窗口随缓冲清账（MEDIA-SEQUENCE 保持单调，防回退）
+        Interlocked.Exchange(ref _waterMs, 0);
+        Volatile.Write(ref _ready, false);
+    }
+
+    // ============ 本地水服务（127.0.0.1 缓存反代 + 清单改写） ============
+
+    private void StartProxy()
+    {
+        _port = _options.ProxyPort ?? GetFreePort();
+        _listener = new HttpListener();
+        _listener.Prefixes.Add($"http://127.0.0.1:{_port}/");
+        _listener.Start();
+        ProxyUrl = $"http://127.0.0.1:{_port}/standby.m3u8";
+        _ = Task.Run(() => AcceptLoopAsync(_cts.Token), CancellationToken.None);
+    }
+
+    private static int GetFreePort()
+    {
+        using var tmp = new TcpListener(IPAddress.Loopback, 0);
+        tmp.Start();
+        var port = ((IPEndPoint)tmp.LocalEndpoint).Port;
+        tmp.Stop();
+        return port;
+    }
+
+    private async Task AcceptLoopAsync(CancellationToken ct)
+    {
+        var listener = _listener;
+        if (listener is null) return;
+        while (!ct.IsCancellationRequested)
+        {
+            HttpListenerContext ctx;
+            try { ctx = await listener.GetContextAsync().ConfigureAwait(false); }
+            catch (Exception) when (ct.IsCancellationRequested) { return; }
+            catch (Exception) when (!ct.IsCancellationRequested) { continue; }
+            _ = Task.Run(() => ServeAsync(ctx, ct), CancellationToken.None);
+        }
+    }
+
+    private async Task ServeAsync(HttpListenerContext ctx, CancellationToken ct)
+    {
+        try
+        {
+            var path = ctx.Request.Url?.AbsolutePath ?? "/";
+            if (path.EndsWith("/standby.m3u8", StringComparison.Ordinal))
+            {
+                var manifest = BuildRewrittenManifest();
+                await WriteResponseAsync(ctx, 200, "application/vnd.apple.mpegurl",
+                    Encoding.UTF8.GetBytes(manifest), ct).ConfigureAwait(false);
+                return;
+            }
+            if (path.Contains("/key/", StringComparison.Ordinal))
+            {
+                // 加密流密钥：按需拉取（清单改写指向本地，取到即缓存）
+                var hex = Path.GetFileName(path);
+                var originUrl = Encoding.UTF8.GetString(Convert.FromHexString(hex));
+                byte[]? key;
+                lock (_lock) _keyCache.TryGetValue(originUrl, out key);
+                key ??= await _fetcher(new Uri(originUrl), StandbyWater.ParseHeaders(_source.Headers), ct)
+                    .ConfigureAwait(false);
+                lock (_lock) _keyCache[originUrl] = key;
+                await WriteResponseAsync(ctx, 200, "application/octet-stream", key, ct).ConfigureAwait(false);
+                return;
+            }
+            var segId = Path.GetFileNameWithoutExtension(path);
+            byte[]? payload;
+            lock (_lock) _segmentBytes.TryGetValue(segId, out payload);
+            payload ??= await FetchOnDemandAsync(segId, ct).ConfigureAwait(false);   // 被逐出/未及抓取：按需拉取
+            if (payload is null)
+            {
+                await WriteResponseAsync(ctx, 404, "application/octet-stream", [], ct).ConfigureAwait(false);
+                return;
+            }
+            await WriteResponseAsync(ctx, 200, "video/mp2t", payload, ct).ConfigureAwait(false);
+        }
+        catch { /* 单请求失败不断服务 */ }
+        finally
+        {
+            try { ctx.Response.Close(); } catch { /* 已断开 */ }
+        }
+    }
+
+    /// <summary>清单改写（拍板 B 滑动窗口）：按喂水窗口账重建清单——MEDIA-SEQUENCE 递进、
+    /// 分片与密钥 URI 全部指向本地代理，起播位置=窗口头（直播头减窗口长），对帧位置可控。
+    /// 旧实现原样改写最近一次清单，起播位置播放器自决、攒水大半不可见，已废。</summary>
+    private string BuildRewrittenManifest()
+    {
+        var sb = new StringBuilder();
+        List<BufferedSegment> window;
+        long sequence;
+        int targetSec;
+        string? keyLine;
+        lock (_lock)
+        {
+            window = new List<BufferedSegment>(_window);
+            sequence = _mediaSequence;
+            targetSec = _targetDurationSec > 0 ? _targetDurationSec : 10;
+            keyLine = _lastKeyLine;
+        }
+        sb.AppendLine("#EXTM3U");
+        sb.AppendLine("#EXT-X-VERSION:3");
+        sb.AppendLine($"#EXT-X-TARGETDURATION:{targetSec}");
+        sb.AppendLine($"#EXT-X-MEDIA-SEQUENCE:{sequence}");
+        if (keyLine is not null) sb.AppendLine(RewriteKeyLine(keyLine, new Uri(_source.Url)));
+        foreach (var seg in window)
+        {
+            sb.AppendLine($"#EXTINF:{seg.DurationMs / 1000.0:0.000},");
+            sb.AppendLine($"{_options.ProxyBase}{seg.ProxyId}");
+        }
+        return sb.ToString();
+    }
+
+    private string RewriteKeyLine(string line, Uri baseUri)
+    {
+        var m = System.Text.RegularExpressions.Regex.Match(line, "URI=\"(?<u>[^\"]+)\"");
+        if (!m.Success) return line;
+        var abs = new Uri(baseUri, m.Groups["u"].Value).ToString();
+        var hex = Convert.ToHexString(Encoding.UTF8.GetBytes(abs));
+        return line.Replace(m.Groups["u"].Value, $"{_options.ProxyBase}key/{hex}", StringComparison.Ordinal);
+    }
+
+    private async Task<byte[]?> FetchOnDemandAsync(string segId, CancellationToken ct)
+    {
+        string? origin;
+        lock (_lock) _originByProxyId.TryGetValue(segId, out origin);
+        if (origin is null) return null;
+        var data = await _fetcher(new Uri(origin), StandbyWater.ParseHeaders(_source.Headers), ct).ConfigureAwait(false);
+        lock (_lock)
+        {
+            _segmentBytes[segId] = data;
+            _bufferedBytes += data.Length;
+            EvictOldestLocked();
+        }
+        return data;
+    }
+
+    private async Task WriteResponseAsync(HttpListenerContext ctx, int status, string contentType,
+        byte[] body, CancellationToken ct)
+    {
+        ctx.Response.StatusCode = status;
+        ctx.Response.ContentType = contentType;
+        ctx.Response.ContentLength64 = body.Length;
+        if (body.Length > 0)
+            await ctx.Response.OutputStream.WriteAsync(body, ct).ConfigureAwait(false);
+    }
+
+    // ============ 探活（非 HLS 直连流：只探活无水） ============
+
+    private async Task<bool> ProbeAliveAsync(CancellationToken ct)
+    {
+        try
+        {
+            var data = await _fetcher(new Uri(_source.Url), StandbyWater.ParseHeaders(_source.Headers), ct)
+                .ConfigureAwait(false);
+            return data.Length > 0;
+        }
+        catch { return false; }
+    }
+
+    // ============ 工具 ============
+
+    private async Task<string> FetchTextAsync(Uri url, CancellationToken ct)
+    {
+        var data = await _fetcher(url, StandbyWater.ParseHeaders(_source.Headers), ct).ConfigureAwait(false);
+        return Encoding.UTF8.GetString(data);
+    }
+
+    internal static IReadOnlyDictionary<string, string>? ParseHeaders(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        try
+        {
+            var parsed = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, string>>(raw);
+            return parsed is null ? null : new Dictionary<string, string>(parsed);
+        }
+        catch { return null; }
+    }
+
+    /// <summary>换屏喂水口：交出本地水服务地址（内核装载即得窗口内全部存水）；非 HLS 或未就绪返回 null。</summary>
+    public string? TakeFeedUrl() => IsReady ? ProxyUrl : null;
+
+    /// <summary>喂水窗口对齐（拍板 B）：换屏前由会话层按旧播放深度设定，新会话起播位置≈旧播放位置，
+    /// 消除内容跳变。夹在上下限之间，防贴头反复缓冲或超出攒水账。
+    /// 审查黄项修（2026-12-03 码审）：写侧进锁与读侧同口径，根除 32 位端 long 撕裂。</summary>
+    public void SetFeedWindowMs(long windowMs)
+    {
+        lock (_lock)
+        {
+            _feedWindowMs = Math.Clamp(windowMs, MinFeedWindowMs, MaxFeedWindowMs);
+        }
+    }
+
+    /// <summary>对帧对准（对帧精度批，老板 2026-12-04 令「进来对准，秒内」）：窗口头裁到目标时刻所在段，
+    /// 起播位置≈旧播放位置；头段无 PDT 账不动（尽力对齐，绝不硬凑）。目标早于窗口头（旧位置已滚出
+    /// 攒水账）不裁不追，交内核寻位沿窗口头钳制。</summary>
+    public void AlignToPdtMs(long targetPdtMs)
+    {
+        if (targetPdtMs <= 0) return;
+        lock (_lock)
+        {
+            _alignTargetPdtMs = targetPdtMs;
+            TrimWindowHeadLocked();
+        }
+    }
+
+    /// <summary>窗口头裁剪（锁内）：头段完整落在目标时刻之前才裁（保留与目标重叠的段作头），
+    /// MEDIA-SEQUENCE 同步递增防清单回退。</summary>
+    private void TrimWindowHeadLocked()
+    {
+        if (_alignTargetPdtMs <= 0) return;
+        var targetSec = _alignTargetPdtMs / 1000.0;
+        while (_window.Count > 1)
+        {
+            var head = _window[0];
+            if (head.PdtSec is not { } pdt) break;   // 头段无 PDT 账：停裁（绝不硬凑）
+            if (pdt + head.DurationMs / 1000.0 > targetSec) break;   // 头段与目标重叠：保留作头
+            _window.RemoveAt(0);
+            _mediaSequence++;
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        await _cts.CancelAsync().ConfigureAwait(false);
+        try { if (_loop is not null) await _loop.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false); }
+        catch { /* 收尾超时不阻断弃装 */ }
+        try { _listener?.Stop(); } catch { /* 幂等无害 */ }
+        _listener?.Close();
+        _cts.Dispose();
+    }
+
+    private sealed record BufferedSegment(string ProxyId, long DurationMs, string OriginUrl, double? PdtSec = null);
+}
+
+/// <summary>攒水器旋钮（对齐主路水位旋钮，铁律 7；端壳下发覆盖由会话层换算后传入）。</summary>
+public sealed class StandbyWaterOptions
+{
+    /// <summary>清单轮询间隔（毫秒）。</summary>
+    public int PollIntervalMs { get; init; } = 2_000;
+    /// <summary>就绪水位线（毫秒）：对齐主路起播水位（出厂 1200）。</summary>
+    public long ReadyWaterMs { get; init; } = 1_200;
+    /// <summary>环形缓冲字节上限（热备稳态增量每秒不足 1MB，方案档七；24MB≈两路热备 30 秒窗口）。</summary>
+    public long MaxBufferBytes { get; init; } = 24 * 1024 * 1024;
+    /// <summary>本地水服务端口（null=系统分配）。</summary>
+    public int? ProxyPort { get; init; }
+    /// <summary>代理分片/密钥路径前缀。</summary>
+    public string ProxyBase { get; init; } = "/standby/";
+    /// <summary>竞速超时（方案档五.2，出厂 15 秒；测试注入短窗）。</summary>
+    public TimeSpan RaceTimeout { get; init; } = TimeSpan.FromSeconds(15);
+    /// <summary>共享段库（多源叠加加速定稿条 6）：备道拉到的段入库喂主画面；null=不入库（旧口径）。
+    /// 可写：会话层建池时按频道注入（共享段库实例由库注册表按频道发放）。</summary>
+    public SharedSegmentLibrary? Library { get; set; }
+}
+
+/// <summary>HLS 媒体清单极简解析（媒体清单口径，主清单另择路）。</summary>
+public static class HlsParser
+{
+    public sealed record HlsSegment(long DurationMs, string OriginUrl, double? PdtSec = null);
+
+    public static List<HlsSegment> ParseSegments(string body, Uri baseUri)
+    {
+        var result = new List<HlsSegment>();
+        double pendingDuration = 0;
+        double? pendingPdt = null;   // PROGRAM-DATE-TIME 账（多源叠加加速：跨源按绝对时刻对齐）
+        foreach (var raw in body.Split('\n'))
+        {
+            var line = raw.TrimEnd('\r').Trim();
+            if (line.StartsWith("#EXTINF:", StringComparison.Ordinal))
+            {
+                var v = line["#EXTINF:".Length..].Split(',')[0];
+                double.TryParse(v, System.Globalization.CultureInfo.InvariantCulture, out pendingDuration);
+                continue;
+            }
+            if (line.StartsWith("#EXT-X-PROGRAM-DATE-TIME:", StringComparison.Ordinal))
+            {
+                var v = line["#EXT-X-PROGRAM-DATE-TIME:".Length..].Trim();
+                if (DateTimeOffset.TryParse(v, System.Globalization.CultureInfo.InvariantCulture,
+                        System.Globalization.DateTimeStyles.AssumeUniversal, out var pdt))
+                    pendingPdt = pdt.ToUnixTimeMilliseconds() / 1000.0;
+                continue;
+            }
+            if (line.StartsWith("#EXT-X-KEY", StringComparison.Ordinal)) continue;
+            if (line.StartsWith("#", StringComparison.Ordinal) || line.Length == 0) continue;
+            if (pendingDuration > 0)
+            {
+                result.Add(new HlsSegment((long)(pendingDuration * 1000), new Uri(baseUri, line).ToString(), pendingPdt));
+                pendingDuration = 0;
+                pendingPdt = null;   // PDT 只修饰紧跟的一段（HLS 规范口径）
+            }
+        }
+        return result;
+    }
+}

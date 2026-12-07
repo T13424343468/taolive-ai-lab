@@ -1,0 +1,256 @@
+name: ai-ab-pixel-test
+
+on:
+  workflow_dispatch:
+    inputs:
+      slot:
+        description: '通道号（0=默认台，N=下切N个台），多开并行各占一台云机'
+        required: false
+        default: '0'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/ai-ab-test.yml'
+
+jobs:
+  build-phone-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cache NuGet packages (跨轮保云：依赖不重下)
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('src/**/*.csproj') }}
+          restore-keys: nuget-${{ runner.os }}-
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.404'
+      - name: Install android workload
+        run: dotnet workload install android
+      - name: Build Release (single-thread, no gcServer — 防 ILLink OOM)
+        run: |
+          export DOTNET_gcServer=0
+          dotnet build src/TaoLive.Phone/TaoLive.Phone.csproj -c Release -maxcpucount:1 -p:UseSharedCompilation=false
+      - uses: actions/upload-artifact@v4
+        with:
+          name: taolive-ai-phone-apk
+          path: src/TaoLive.Phone/bin/Release/net10.0-android36.0/*-Signed.apk
+          if-no-files-found: error
+
+  ai-ab-capture:
+    runs-on: ubuntu-24.04
+    needs: build-phone-apk
+    timeout-minutes: 120
+    steps:
+      - name: Download built APK
+        uses: actions/download-artifact@v4
+        with:
+          name: taolive-ai-phone-apk
+          path: apk
+
+      - name: Stage fresh APK
+        run: |
+          ls -la apk/
+          cp apk/*-Signed.apk TaoLive-phone.apk
+          sha256sum TaoLive-phone.apk
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Free runner disk (云机盘紧：清预装工具链腾空间)
+        run: |
+          df -h / | tail -1
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/.ghcup /opt/hostedtoolcache/go || true
+          sudo docker image prune -af > /dev/null 2>&1 || true
+          df -h / | tail -1
+
+      - name: Install Android SDK (base)
+        run: |
+          ANDROID_HOME=$RUNNER_TEMP/android-sdk
+          mkdir -p $ANDROID_HOME/cmdline-tools
+          curl -sSL -o cmdline-tools.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+          unzip -q cmdline-tools.zip -d $ANDROID_HOME/cmdline-tools
+          mv $ANDROID_HOME/cmdline-tools/cmdline-tools $ANDROID_HOME/cmdline-tools/latest
+          export ANDROID_SDK_ROOT=$ANDROID_HOME
+          export PATH=$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager --list | awk '{gsub(/^ +/,""); sub(/ .*/,""); print}' | grep -E '^system-images;android-[0-9]+;[a-z_]+;x86_64$' | sort -u | tee /tmp/x86-images.txt
+          PICK=""
+          for CAND in "system-images;android-31;google_apis;x86_64" "system-images;android-30;google_apis;x86_64"; do
+            if grep -qxF "$CAND" /tmp/x86-images.txt; then PICK="$CAND"; break; fi
+          done
+          [ -n "$PICK" ] || { echo "NO_X86_IMAGE_AVAILABLE"; cat /tmp/x86-images.txt; exit 1; }
+          echo "PICKED=$PICK"
+          echo "PICK=$PICK" >> $GITHUB_ENV
+          sdkmanager "platform-tools" "emulator" "$PICK"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> $GITHUB_ENV
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> $GITHUB_ENV
+          echo "$ANDROID_HOME/cmdline-tools/latest/bin" >> $GITHUB_PATH
+          echo "$ANDROID_HOME/platform-tools" >> $GITHUB_PATH
+
+      - name: Create AVD
+        run: |
+          set -e
+          export ANDROID_AVD_HOME=$HOME/.android/avd
+          export ANDROID_USER_HOME=$HOME/.android
+          mkdir -p "$ANDROID_AVD_HOME"
+          echo no | avdmanager create avd -n testavd -k "$PICK" || true
+          CFG=$ANDROID_AVD_HOME/testavd.avd/config.ini
+          grep -q '^hw.lcd.width=' "$CFG" && sed -i 's|^hw.lcd.width=.*|hw.lcd.width=1080|' "$CFG" || echo 'hw.lcd.width=1080' >> "$CFG"
+          grep -q '^hw.lcd.height=' "$CFG" && sed -i 's|^hw.lcd.height=.*|hw.lcd.height=2400|' "$CFG" || echo 'hw.lcd.height=2400' >> "$CFG"
+          grep -q '^hw.lcd.density=' "$CFG" && sed -i 's|^hw.lcd.density=.*|hw.lcd.density=420|' "$CFG" || echo 'hw.lcd.density=420' >> "$CFG"
+          grep -q '^hw.gpu.enabled=' "$CFG" && sed -i 's|^hw.gpu.enabled=.*|hw.gpu.enabled=no|' "$CFG" || echo 'hw.gpu.enabled=no' >> "$CFG"
+          grep -q '^hw.gpu.mode=' "$CFG" && sed -i 's|^hw.gpu.mode=.*|hw.gpu.mode=off|' "$CFG" || echo 'hw.gpu.mode=off' >> "$CFG"
+          grep -q '^hw.cpu.ncore=' "$CFG" && sed -i 's|^hw.cpu.ncore=.*|hw.cpu.ncore=4|' "$CFG" || echo 'hw.cpu.ncore=4' >> "$CFG"
+          grep -q '^hw.ramSize=' "$CFG" && sed -i 's|^hw.ramSize=.*|hw.ramSize=2048|' "$CFG" || echo 'hw.ramSize=2048' >> "$CFG"
+          grep -q '^disk.dataPartition.size=' "$CFG" && sed -i 's|^disk.dataPartition.size=.*|disk.dataPartition.size=2048MB|' "$CFG" || echo 'disk.dataPartition.size=2048MB' >> "$CFG"
+          grep -q '^disk.cachePartition.size=' "$CFG" && sed -i 's|^disk.cachePartition.size=.*|disk.cachePartition.size=128MB|' "$CFG" || echo 'disk.cachePartition.size=128MB' >> "$CFG"
+          cat "$CFG"
+
+      - name: Boot emulator (KVM if available, else TCG)
+        run: |
+          set -x
+          export ANDROID_AVD_HOME=$HOME/.android/avd
+          export ANDROID_USER_HOME=$HOME/.android
+          if [ -w /dev/kvm ] || groups | grep -qw kvm; then
+            ACCEL=""
+            echo "USING_KVM"
+          else
+            sudo chmod 666 /dev/kvm 2>/dev/null && ACCEL="" && echo "USING_KVM_AFTER_CHMOD" || ACCEL="-no-accel"
+            [ -n "$ACCEL" ] && echo "USING_TCG_FALLBACK"
+          fi
+          EMU=$ANDROID_HOME/emulator/emulator
+          set +e
+          "$EMU" @testavd -no-window -no-audio -no-boot-anim -no-snapshot $ACCEL -gpu swiftshader_indirect -memory 3072 -show-kernel > emulator.log 2>&1 &
+          EMUPID=$!
+          sleep 45
+          if ! kill -0 $EMUPID 2>/dev/null; then
+            echo "EMULATOR_DIED_AT_START"
+            cat emulator.log
+            exit 1
+          fi
+          echo "ENGINE_ALIVE_AFTER_45S"
+
+      - name: Wait for boot (bounded, fast-fail)
+        run: |
+          START=$SECONDS
+          while true; do
+            if timeout 40 adb wait-for-device; then
+              if timeout 40 adb shell getprop sys.boot_completed 2>/dev/null | grep -q '^1$'; then
+                echo "BOOT_COMPLETED"
+                break
+              fi
+            fi
+            if [ $((SECONDS - START)) -gt 6000 ]; then
+              echo "BOOT_TIMEOUT_100MIN"
+              tail -120 emulator.log || true
+              exit 1
+            fi
+            sleep 15
+          done
+          adb shell getprop ro.build.version.release || true
+          adb shell getprop ro.product.cpu.abilist || true
+
+      - name: Install APK (vc27 AI 版)
+        run: |
+          adb install -r TaoLive-phone.apk
+          adb shell pm list packages | grep com.taolive.phone || echo "PACKAGE_NOT_FOUND"
+
+      - name: Phase A — AI 开（默认开）实弹取证
+        run: |
+          adb root || true
+          sleep 3
+          adb wait-for-device || true
+          # 预置偏好：AI 开（显式落账，与 B 相同结构只差一个键）
+          adb shell mkdir -p /data/data/com.taolive.phone/shared_prefs || true
+          cat > taolive_prefs_on.xml <<'XML'
+          <?xml version='1.0' encoding='utf-8' standalone='yes' ?>
+          <map>
+              <boolean name="orientation_lock" value="true" />
+              <boolean name="orientation_lock_landscape" value="true" />
+              <boolean name="aura_enabled" value="true" />
+          </map>
+          XML
+          adb push taolive_prefs_on.xml /data/data/com.taolive.phone/shared_prefs/taolive_prefs.xml || echo "SEED_PUSH_FAILED"
+          APP_UID=$(adb shell dumpsys package com.taolive.phone | grep -m1 "userId=" | sed 's/.*userId=//;s/[^0-9].*//')
+          [ -n "$APP_UID" ] && adb shell chown $APP_UID:$APP_UID /data/data/com.taolive.phone/shared_prefs/taolive_prefs.xml || true
+          adb shell chmod 660 /data/data/com.taolive.phone/shared_prefs/taolive_prefs.xml || true
+          # 起播（默认台），AI 开
+          adb logcat -G 16M || true
+          adb logcat -c
+          (adb logcat -v time > logcat-phaseA.txt 2>&1 &) || true
+          adb shell monkey -p com.taolive.phone -c android.intent.category.LAUNCHER 1 || true
+          sleep 40
+          # 多开通道（老板2026-12-04令「可以多开几台真机通道没必要排队」）：按 slot 下切 N 个台，各通道不同台并行取证
+          SLOT=${{ github.event.inputs.slot || '0' }}
+          i=0; while [ "$i" -lt "$SLOT" ] 2>/dev/null; do adb shell input keyevent 20; sleep 35; i=$((i+1)); done
+          echo "CHANNEL_SLOT=$SLOT"
+          sleep 60
+          adb shell screencap -p /sdcard/t.png && adb pull /sdcard/t.png ai-on-1.png || true
+          sleep 20
+          adb shell screencap -p /sdcard/t.png && adb pull /sdcard/t.png ai-on-2.png || true
+          sleep 20
+          adb shell screencap -p /sdcard/t.png && adb pull /sdcard/t.png ai-on-3.png || true
+          adb shell "dumpsys activity activities | grep -i taolive.phone" || echo "ACTIVITY_NOT_TOP"
+
+      - name: Phase B — AI 关对照实弹取证
+        run: |
+          adb shell am force-stop com.taolive.phone || true
+          sleep 5
+          adb logcat -c
+          (adb logcat -v time > logcat-phaseB.txt 2>&1 &) || true
+          cat > taolive_prefs_off.xml <<'XML'
+          <?xml version='1.0' encoding='utf-8' standalone='yes' ?>
+          <map>
+              <boolean name="orientation_lock" value="true" />
+              <boolean name="orientation_lock_landscape" value="true" />
+              <boolean name="aura_enabled" value="false" />
+          </map>
+          XML
+          adb push taolive_prefs_off.xml /data/data/com.taolive.phone/shared_prefs/taolive_prefs.xml || echo "SEED_PUSH_FAILED"
+          APP_UID=$(adb shell dumpsys package com.taolive.phone | grep -m1 "userId=" | sed 's/.*userId=//;s/[^0-9].*//')
+          [ -n "$APP_UID" ] && adb shell chown $APP_UID:$APP_UID /data/data/com.taolive.phone/shared_prefs/taolive_prefs.xml || true
+          adb shell chmod 660 /data/data/com.taolive.phone/shared_prefs/taolive_prefs.xml || true
+          adb shell monkey -p com.taolive.phone -c android.intent.category.LAUNCHER 1 || true
+          sleep 40
+          SLOT=${{ github.event.inputs.slot || '0' }}
+          i=0; while [ "$i" -lt "$SLOT" ] 2>/dev/null; do adb shell input keyevent 20; sleep 35; i=$((i+1)); done
+          sleep 60
+          adb shell screencap -p /sdcard/t.png && adb pull /sdcard/t.png ai-off-1.png || true
+          sleep 20
+          adb shell screencap -p /sdcard/t.png && adb pull /sdcard/t.png ai-off-2.png || true
+          sleep 20
+          adb shell screencap -p /sdcard/t.png && adb pull /sdcard/t.png ai-off-3.png || true
+          adb logcat -d > logcat-full.txt || true
+
+      - name: AI 内核装载取证（logcat 关键行）
+        run: |
+          grep -iE "taoai|aura|AI内核|AI 站|音画质|AiKernel" logcat-phaseA.txt > ai-log-phaseA.txt || true
+          grep -iE "taoai|aura|AI内核|AI 站|音画质|AiKernel" logcat-phaseB.txt > ai-log-phaseB.txt || true
+          wc -l ai-log-phaseA.txt ai-log-phaseB.txt || true
+          tail -40 ai-log-phaseA.txt || true
+
+      - name: Upload AI A/B evidence
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: taolive-ai-ab-evidence
+          path: |
+            ai-on-*.png
+            ai-off-*.png
+            ai-log-phaseA.txt
+            ai-log-phaseB.txt
+            logcat-phaseA.txt
+            logcat-phaseB.txt
+            logcat-full.txt
+            emulator.log
+          if-no-files-found: warn
