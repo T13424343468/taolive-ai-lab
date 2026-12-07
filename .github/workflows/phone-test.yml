@@ -183,50 +183,136 @@ jobs:
           adb install -r TaoLive-phone.apk
           adb shell pm list packages | grep com.taolive.ai || echo "PACKAGE_NOT_FOUND"
 
-      - name: Single-point rounds (一次起机改配置连测：杜比各档逐轮取证)
+      - name: Round 1 (SdrEnhance) 单点取证
         run: |
-          for TIER in SdrEnhance HdrGlobal HdrFull; do
-            echo "===== ROUND $TIER ====="
-            adb shell pm clear com.taolive.ai || true
-            sleep 2
-            adb root || true
-            sleep 3
-            adb wait-for-device || true
-            adb shell mkdir -p /data/data/com.taolive.ai/shared_prefs || true
-            cat > taolive_prefs.xml <<XML
-            <?xml version='1.0' encoding='utf-8' standalone='yes' ?>
-            <map>
-                <boolean name="orientation_lock" value="true" />
-                <boolean name="orientation_lock_landscape" value="true" />
-                <string name="aura_force_tier" value="$TIER" />
-            </map>
-            XML
-            adb push taolive_prefs.xml /data/data/com.taolive.ai/shared_prefs/taolive_prefs.xml || echo "SEED_PUSH_FAILED"
-            APP_UID=$(adb shell dumpsys package com.taolive.ai | grep -m1 "userId=" | sed 's/.*userId=//;s/[^0-9].*//')
-            [ -n "$APP_UID" ] && adb shell chown $APP_UID:$APP_UID /data/data/com.taolive.ai/shared_prefs/taolive_prefs.xml || true
-            adb shell chmod 660 /data/data/com.taolive.ai/shared_prefs/taolive_prefs.xml || true
-            adb logcat -c
-            (adb logcat -v time > round-$TIER.logcat 2>&1 &) || true
-            adb shell monkey -p com.taolive.ai -c android.intent.category.LAUNCHER 1 || true
-            sleep 60
-            adb shell screencap -p /sdcard/t.png && adb pull /sdcard/t.png round-$TIER-60s.png || true
-            adb shell input keyevent 20
-            sleep 30
-            adb shell screencap -p /sdcard/t.png && adb pull /sdcard/t.png round-$TIER-switch.png || true
-            adb logcat -d > round-$TIER-full.log || true
-            grep -m3 "\[Aura\]" round-$TIER-full.log > round-$TIER-tier.txt || true
-            adb shell "dumpsys dropbox --print" > round-$TIER-dropbox.txt 2>/dev/null || echo "NO_DROPBOX" > round-$TIER-dropbox.txt
-            pkill -f "logcat -v time" 2>/dev/null || true
-            adb shell am force-stop com.taolive.ai || true
-          done
+          echo "===== ROUND SdrEnhance ====="
+          adb shell pm clear com.taolive.ai || true
+          sleep 2
+          adb root || true
+          sleep 3
+          adb wait-for-device || true
+          adb shell mkdir -p /data/data/com.taolive.ai/shared_prefs || true
+          cat > taolive_prefs.xml <<XML
+          <?xml version='1.0' encoding='utf-8' standalone='yes' ?>
+          <map>
+              <boolean name="orientation_lock" value="true" />
+              <boolean name="orientation_lock_landscape" value="true" />
+              <string name="aura_force_tier" value="SdrEnhance" />
+          </map>
+          XML
+          adb push taolive_prefs.xml /data/data/com.taolive.ai/shared_prefs/taolive_prefs.xml || echo "SEED_PUSH_FAILED"
+          APP_UID=$(adb shell dumpsys package com.taolive.ai | grep -m1 "userId=" | sed 's/.*userId=//;s/[^0-9].*//')
+          [ -n "$APP_UID" ] && adb shell chown $APP_UID:$APP_UID /data/data/com.taolive.ai/shared_prefs/taolive_prefs.xml || true
+          adb shell chmod 660 /data/data/com.taolive.ai/shared_prefs/taolive_prefs.xml || true
+          adb logcat -c
+          (adb logcat -v time > round-SdrEnhance.logcat 2>&1 &) || true
+          adb shell monkey -p com.taolive.ai -c android.intent.category.LAUNCHER 1 || true
+          sleep 60
+          adb shell screencap -p /sdcard/t.png && adb pull /sdcard/t.png round-SdrEnhance-60s.png || true
+          adb shell input keyevent 20
+          sleep 30
+          adb shell screencap -p /sdcard/t.png && adb pull /sdcard/t.png round-SdrEnhance-switch.png || true
+          adb logcat -d > round-SdrEnhance-full.log || true
+          grep -m3 "\[Aura\]" round-SdrEnhance-full.log > round-SdrEnhance-tier.txt || true
+          adb shell "dumpsys dropbox --print" > round-SdrEnhance-dropbox.txt 2>/dev/null || echo "NO_DROPBOX" > round-SdrEnhance-dropbox.txt
+          pkill -f "logcat -v time" 2>/dev/null || true
+          adb shell am force-stop com.taolive.ai || true
 
-      - name: Upload early evidence (中途可拉：启动+取证截图)
+      - name: Upload round 1 evidence (出一个取一个)
         uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: taolive-phone-early-evidence
+          name: taolive-round-1-SdrEnhance
           path: |
-            round-*
+            round-SdrEnhance-*
+          if-no-files-found: warn
+
+      - name: Round 2 (HdrGlobal) 单点取证
+        run: |
+          echo "===== ROUND HdrGlobal ====="
+          adb shell pm clear com.taolive.ai || true
+          sleep 2
+          adb root || true
+          sleep 3
+          adb wait-for-device || true
+          adb shell mkdir -p /data/data/com.taolive.ai/shared_prefs || true
+          cat > taolive_prefs.xml <<XML
+          <?xml version='1.0' encoding='utf-8' standalone='yes' ?>
+          <map>
+              <boolean name="orientation_lock" value="true" />
+              <boolean name="orientation_lock_landscape" value="true" />
+              <string name="aura_force_tier" value="HdrGlobal" />
+          </map>
+          XML
+          adb push taolive_prefs.xml /data/data/com.taolive.ai/shared_prefs/taolive_prefs.xml || echo "SEED_PUSH_FAILED"
+          APP_UID=$(adb shell dumpsys package com.taolive.ai | grep -m1 "userId=" | sed 's/.*userId=//;s/[^0-9].*//')
+          [ -n "$APP_UID" ] && adb shell chown $APP_UID:$APP_UID /data/data/com.taolive.ai/shared_prefs/taolive_prefs.xml || true
+          adb shell chmod 660 /data/data/com.taolive.ai/shared_prefs/taolive_prefs.xml || true
+          adb logcat -c
+          (adb logcat -v time > round-HdrGlobal.logcat 2>&1 &) || true
+          adb shell monkey -p com.taolive.ai -c android.intent.category.LAUNCHER 1 || true
+          sleep 60
+          adb shell screencap -p /sdcard/t.png && adb pull /sdcard/t.png round-HdrGlobal-60s.png || true
+          adb shell input keyevent 20
+          sleep 30
+          adb shell screencap -p /sdcard/t.png && adb pull /sdcard/t.png round-HdrGlobal-switch.png || true
+          adb logcat -d > round-HdrGlobal-full.log || true
+          grep -m3 "\[Aura\]" round-HdrGlobal-full.log > round-HdrGlobal-tier.txt || true
+          adb shell "dumpsys dropbox --print" > round-HdrGlobal-dropbox.txt 2>/dev/null || echo "NO_DROPBOX" > round-HdrGlobal-dropbox.txt
+          pkill -f "logcat -v time" 2>/dev/null || true
+          adb shell am force-stop com.taolive.ai || true
+
+      - name: Upload round 2 evidence (出一个取一个)
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: taolive-round-2-HdrGlobal
+          path: |
+            round-HdrGlobal-*
+          if-no-files-found: warn
+
+      - name: Round 3 (HdrFull) 单点取证
+        run: |
+          echo "===== ROUND HdrFull ====="
+          adb shell pm clear com.taolive.ai || true
+          sleep 2
+          adb root || true
+          sleep 3
+          adb wait-for-device || true
+          adb shell mkdir -p /data/data/com.taolive.ai/shared_prefs || true
+          cat > taolive_prefs.xml <<XML
+          <?xml version='1.0' encoding='utf-8' standalone='yes' ?>
+          <map>
+              <boolean name="orientation_lock" value="true" />
+              <boolean name="orientation_lock_landscape" value="true" />
+              <string name="aura_force_tier" value="HdrFull" />
+          </map>
+          XML
+          adb push taolive_prefs.xml /data/data/com.taolive.ai/shared_prefs/taolive_prefs.xml || echo "SEED_PUSH_FAILED"
+          APP_UID=$(adb shell dumpsys package com.taolive.ai | grep -m1 "userId=" | sed 's/.*userId=//;s/[^0-9].*//')
+          [ -n "$APP_UID" ] && adb shell chown $APP_UID:$APP_UID /data/data/com.taolive.ai/shared_prefs/taolive_prefs.xml || true
+          adb shell chmod 660 /data/data/com.taolive.ai/shared_prefs/taolive_prefs.xml || true
+          adb logcat -c
+          (adb logcat -v time > round-HdrFull.logcat 2>&1 &) || true
+          adb shell monkey -p com.taolive.ai -c android.intent.category.LAUNCHER 1 || true
+          sleep 60
+          adb shell screencap -p /sdcard/t.png && adb pull /sdcard/t.png round-HdrFull-60s.png || true
+          adb shell input keyevent 20
+          sleep 30
+          adb shell screencap -p /sdcard/t.png && adb pull /sdcard/t.png round-HdrFull-switch.png || true
+          adb logcat -d > round-HdrFull-full.log || true
+          grep -m3 "\[Aura\]" round-HdrFull-full.log > round-HdrFull-tier.txt || true
+          adb shell "dumpsys dropbox --print" > round-HdrFull-dropbox.txt 2>/dev/null || echo "NO_DROPBOX" > round-HdrFull-dropbox.txt
+          pkill -f "logcat -v time" 2>/dev/null || true
+          adb shell am force-stop com.taolive.ai || true
+
+      - name: Upload round 3 evidence (出一个取一个)
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: taolive-round-3-HdrFull
+          path: |
+            round-HdrFull-*
           if-no-files-found: warn
 
       - name: Clean-pref control (清档对照：pm clear 后重启，画面应回 16:9 居中)
@@ -245,7 +331,6 @@ jobs:
         with:
           name: taolive-next-phone-evidence
           path: |
-            round-*
             clean-relaunch.png
             ui-clean.xml
             emulator.log
