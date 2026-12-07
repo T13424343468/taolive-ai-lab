@@ -45,6 +45,11 @@ jobs:
           dotnet-version: '10.0.404'
       - name: Build Win shell (x64, warnings-as-errors)
         run: dotnet build src/TaoLive.Win/TaoLive.Win.csproj -c Release -p:Platform=x64 -maxcpucount:1 -p:UseSharedCompilation=false
+      - name: XAML compiler forensics (XamlCompiler exit 1 无明细，取 output.json 定位)
+        if: failure()
+        shell: pwsh
+        run: |
+          Get-ChildItem -Recurse src/TaoLive.Win/obj -Filter output.json | ForEach-Object { Write-Host "=== $($_.FullName) ==="; Get-Content $_.FullName -Raw }
       - name: Build Win kernel (码率上限口编译核验)
         run: dotnet build src/TaoLive.Kernel.Win/TaoLive.Kernel.Win.csproj -c Release -maxcpucount:1 -p:UseSharedCompilation=false
       - uses: actions/upload-artifact@v4
