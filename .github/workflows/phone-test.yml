@@ -41,7 +41,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: taolive-next-phone-apk
-          path: src/TaoLive.Phone/bin/Release/net10.0-android36.0/*-Signed.apk
+          path: src/TaoLive.Phone/bin/Release/net10.0-android36.0/**/*-Signed.apk
           if-no-files-found: error
 
   install-and-launch:
