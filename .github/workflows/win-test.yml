@@ -23,7 +23,6 @@ jobs:
           key: nuget-win-${{ hashFiles('src/**/*.csproj','tests/**/*.csproj') }}
           restore-keys: nuget-win-
       - uses: actions/setup-dotnet@v4
-      - uses: microsoft/setup-msbuild@v2
         with:
           dotnet-version: '10.0.404'
       - name: Run full test suite
