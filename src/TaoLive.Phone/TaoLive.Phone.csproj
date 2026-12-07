@@ -15,7 +15,7 @@
     <SupportedOSPlatformVersion>24</SupportedOSPlatformVersion>
     <_ExtraTrimmerArgs Condition="'$(Configuration)' == 'Release'">--action copy System.Collections --action copy System.Collections.Concurrent --action copy System.Collections.NonGeneric --action copy System.Collections.Specialized --action copy System.ComponentModel.TypeConverter --action copy System.Diagnostics.DiagnosticSource --action copy System.Diagnostics.Process --action copy System.IO.FileSystem.DriveInfo --action copy System.Linq --action copy System.Net.Http --action copy System.Net.HttpListener --action copy System.Net.NameResolution --action copy System.Net.Primitives --action copy System.Net.Requests --action copy System.Net.Security --action copy System.Net.WebProxy --action copy System.Private.Uri --action copy System.Private.Xml.Linq --action copy System.Security.Claims --action copy System.Security.Cryptography --action copy System.Text.Encodings.Web --action copy System.Text.Json --action copy System.Text.RegularExpressions --action copy System.Threading.Channels --action copy System.Runtime.Numerics</_ExtraTrimmerArgs>
     <!-- 双64内核（老板令 2026-12-04「手机是双64内核」）：arm64 真机 + x64 模拟器/云机，两路 64 位 ABI 随包 -->
-    <RuntimeIdentifiers>android-arm64</RuntimeIdentifiers>
+    <RuntimeIdentifiers>android-arm64;android-x64</RuntimeIdentifiers>
     <!-- 签名链纪律：道系安卓实包统一 C1 证书链（2026-11-07 总监抽查回灌）。缺此块 CI 用随机调试钥，
          与既有签名不同 → 老版卸不掉、新版装不上 → 桌面双图标（老板真机 2026-11-15 反馈根因之二） -->
     <AndroidKeyStore>True</AndroidKeyStore>
