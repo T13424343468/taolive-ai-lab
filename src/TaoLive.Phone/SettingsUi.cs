@@ -5,6 +5,7 @@ using Android.OS;
 using Android.Views;
 using Android.Views.Animations;
 using Android.Widget;
+using TaoAura.Video;
 using TaoLive.App;
 using TaoLive.Foundation;
 using TaoLive.Model;
@@ -94,7 +95,7 @@ public partial class MainActivity
                         CrashNet.Record($"[预热] {ch.Name} 备线票焐热未成照常走既有自救");
                         return;
                     }
-                    CrashNet.Record($"[预热] {ch.Name} 备线票焐热完成（灌速探针）");
+                    // 日志瘦身令 2026-12-06：焐热完成属正常进展，不落账（焐热未成仍落账）
                     StartBackupPrefill(ch, url, s, endpoint); // 包7 灌水版：票焐热后备源建连灌水，攒满即秒切
                 }
             }
@@ -205,7 +206,8 @@ public partial class MainActivity
         // vc111 老板令「全页面统一电视端水墨透光」：面板改自适应透底（亮屏76/暗房108），画面透出、
         // 文字清晰由可读性投影兜底（电视端 vc53 同口径）；不再用近实色底闷住画面。
         panel.SetBackgroundColor(InkTranslucency.PanelColor(this));
-        panel.SetPadding(Dp(UiScale.EdgePadDp), SafeTopInset(Dp(10)), Dp(UiScale.EdgePadDp), Dp(30)); // vc116⑬：顶部避让挖孔/状态栏；vc119 左右统一 24dp 边线；vc121 同类排查：底部随系统圆角让位，关闭行不落弧区；vc137 老板令（15:59「直到离底部边缘20间距」）：底部内距固定 20dp，圆角让位退场（按钮左右 24dp 边距探不进弧区）；vc139 老板令：底部按钮间距 20→30
+        panel.SetPadding(SafeEdgePadPx(UiScale.EdgePadDp), SafeTopInset(Dp(10)), SafeEdgePadPx(UiScale.EdgePadDp), Dp(30)); // vc116⑬：顶部避让挖孔/状态栏；vc119 左右统一 24dp 边线；vc121 同类排查：底部随系统圆角让位，关闭行不落弧区；vc137 老板令（15:59「直到离底部边缘20间距」）：底部内距固定 20dp，圆角让位退场（按钮左右 24dp 边距探不进弧区）；vc139 老板令：底部按钮间距 20→30；vc155 老板令（12-08）：左右改 SafeEdgePadPx 统一口径——避开挖孔且两侧留白一致
+        AttachSafeInsetListener(panel, UiScale.EdgePadDp, Dp(10), Dp(30)); // vc156 老板令（12-08「不允许元素闪烁」）：面板缓存复用，边距改实时监听——横竖屏切换即时重算，值未变不动零闪烁
         panel.Visibility = ViewStates.Gone;
 
         // 页头：标题（v26 原型口径）。vc117 令11（2026-11-28 老板拍板）：左上角「←」全删，
@@ -821,10 +823,18 @@ public partial class MainActivity
         // 无蜂窝能力设备整条流量链路旁路，兼容性：电视/电脑端没有蜂窝）
         var boostRow = NewCardRow(toggleCard, "多源叠加加速", BoostSubtitle(), first: false);
         NewSwitch(boostRow, _prefs.GetBoolean("multisource_boost", true), _ => ToggleMultiSourceBoost());
-        // 引擎接入班（2026-12-03 老板令「拿历史版本去做」）：音画质增强开关——引擎总闸，两版共享。
-        // 老板 2026-12-03 令「所有开关都默认开」：默认开。
-        var auraRow = NewCardRow(toggleCard, "音画质增强", "", first: false);
-        NewSwitch(auraRow, AuraWiring.Enabled, _ => ToggleAura());
+        // 画质三档（2026-12-08 老板定稿令：只要三档 自然/标准/影院，无自定义旋钮、无功能开关，
+        // 默认标准；原「音画质增强」开关行直接改成档位选择行，点行循环切档即时生效）
+        var auraRow = NewCardRow(toggleCard, "画质档位", "", first: false);
+        var presetText = new TextView(this)
+        {
+            Text = PresetName(AuraWiring.LoadPreset(_prefs!)),
+            TextSize = UiScale.Item,
+        };
+        presetText.SetTextColor(Color.ParseColor(InkTranslucency.TextSecondary));
+        InkTranslucency.ApplyReadabilityShadow(presetText);
+        auraRow.AddView(presetText, new LinearLayout.LayoutParams(-2, -2) { LeftMargin = Dp(12), RightMargin = Dp(12) }); // vc156 老板令（12-08）：值文本右缘补 12dp 净距——横屏滚动条内嵌占位下值文字不再顶到裁切边（真机截图「标准」被裁半根因防线）
+        auraRow.Click += (_, _) => CycleQualityPreset();
         toggleCard.AddView(CardLine()); // vc119：底横线收组
 
         // —— 入口组卡片（逐级进入；vc113 原型 03 节：运行统计/诊断日志/进阶调优/关于，各自独立子页） ——
@@ -939,6 +949,25 @@ public partial class MainActivity
             ShowMobileDataGuide();
     }
 
+    /// <summary>画质三档循环切档（2026-12-08 老板定稿令）：自然→标准→影院循环，点行即切、即时生效，
+    /// 经 AuraWiring 持久化并同步引擎；引擎任何异常只落日志，播放不受影响。</summary>
+    private void CycleQualityPreset()
+    {
+        var next = (AuraQualityPreset)(((int)AuraWiring.LoadPreset(_prefs!) + 1) % 4);
+        AuraWiring.SetQualityPreset(_prefs!, next);
+        RefreshSettingsRows();
+        ShowToast($"画质档位：{PresetName(next)}");
+    }
+
+    /// <summary>档位显示名（与老板定稿口径一致：自然/标准/影院/源质）。</summary>
+    private static string PresetName(AuraQualityPreset p) => p switch
+    {
+        AuraQualityPreset.Natural => "自然",
+        AuraQualityPreset.Cinema => "影院",
+        AuraQualityPreset.Source => "源质",
+        _ => "标准",
+    };
+
     /// <summary>流量引导询问框（定稿条 4）：只在「流量确实没开」时出现，终身免跳口径。
     /// 自绘确认浮层（vc142 老板令：白底 AlertDialog 退场，风格对齐现有浮层体系）。
     /// 确认后弹系统网络连接半屏面板（老板 12-03 令「不退应用跳来跳去」）：移动数据总闸就在
@@ -967,15 +996,6 @@ public partial class MainActivity
         _prefs.Edit()?.PutBoolean("precheck_enabled", _precheckEnabled)?.Apply();
         RefreshSettingsRows();
         ShowToast(_precheckEnabled ? "预检握手：开" : "预检握手：关");
-    }
-
-    /// <summary>音画质增强开关（2026-12-03 老板令「拿历史版本去做」）：切换并持久化，
-    /// 经 AuraWiring 同步引擎开关与挂点工厂；引擎任何异常只关站回直出，播放不受影响。</summary>
-    private void ToggleAura()
-    {
-        AuraWiring.SetEnabled(_prefs!, !AuraWiring.Enabled);
-        RefreshSettingsRows();
-        ShowToast(AuraWiring.Enabled ? "音画质增强：开" : "音画质增强：关");
     }
 
     /// <summary>加工站账行钩子（分树 2026-12-05）：版本分支实现（AI 版=AI 能力账）；无实现=调用剔除。</summary>
@@ -1094,31 +1114,31 @@ public partial class MainActivity
     /// 纯解析无副作用，行格式与打点侧（MainActivity 埋点/取票/连接失败）逐一对齐，不猜行文。</summary>
     internal static string BuildRunStats(string log)
     {
-        int startupOk = 0, startupStall = 0; string lastStartup = "";
-        int smoothOk = 0, smoothStall = 0;
+        int startupStall = 0;
+        int smoothStall = 0;
         int videoIdle = 0, failover = 0; string lastFailover = "";
-        int connFail = 0, playerErr = 0, ticketOk = 0, ticketFail = 0, uncaught = 0;
+        int connFail = 0, playerErr = 0, ticketFail = 0, uncaught = 0;
         foreach (var raw in log.Split('\n'))
         {
             var line = raw.TrimEnd();
-            if (line.Contains("[起播流畅]")) { startupOk++; lastStartup = line[(line.IndexOf("[起播流畅]", StringComparison.Ordinal) + 6)..].Trim(); }
-            else if (line.Contains("[画面平稳]")) { if (line.Contains("疑似卡顿")) smoothStall++; else smoothOk++; }
+            if (line.Contains("[起播流畅]")) startupStall++; // 日志瘦身令 2026-12-06：正常起播行不落账，此行只剩含卡顿疑点的
+            else if (line.Contains("[画面平稳]")) smoothStall++; // 同令：正常帧间隔行不落账，此行只剩疑似卡顿的
             else if (line.Contains("[视频停滞]")) videoIdle++;
             else if (line.Contains("[换源黑屏]")) { failover++; lastFailover = line[(line.IndexOf("[换源黑屏]", StringComparison.Ordinal) + 6)..].Trim(); }
             else if (line.Contains("(player error", StringComparison.Ordinal)) playerErr++;
             else if (line.Contains("[ConnectFailure]")) connFail++;
-            else if (line.Contains("[取票]")) { if (line.Contains("成功")) ticketOk++; else ticketFail++; }
+            else if (line.Contains("[取票]")) ticketFail++; // 同令：取票成功行不落账，此行只剩失败/退避/坏票
             else if (line.Contains("未捕获异常")) uncaught++;
         }
+        // 日志瘦身令 2026-12-06：正常行不落账，统计只出异常读数
         return
             "—— 播放流畅（近期台账）——\n" +
-            $"起播到平稳：{startupOk} 次（{lastStartup}）\n" +
             $"起播窗卡顿：{startupStall} 次 · 平稳轮询疑点：{smoothStall} 轮\n" +
             $"视频停滞（白屏只出声排查锚点）：{videoIdle} 次\n" +
             $"换源恢复出画：{failover} 次（{lastFailover}）\n\n" +
             "—— 稳定性 ——\n" +
             $"全线路不可达：{connFail} 次 · 换源播放器报错：{playerErr} 次\n" +
-            $"取票：成功 {ticketOk} · 失败 {ticketFail}\n" +
+            $"取票失败：{ticketFail} 次\n" +
             $"未捕获异常：{uncaught} 次\n\n" +
             "统计范围：近期 1MB 台账（轮转两代封顶）";
     }
@@ -1133,7 +1153,8 @@ public partial class MainActivity
     {
         int pad = Dp(20); // vc138 老板令（「所有页面统一 左右一律20」）：子页骨架左右 24→20，内部元素各自对齐不动
         var box = new LinearLayout(this) { Orientation = Orientation.Vertical };
-        box.SetPadding(pad, SafeTopInset(pad), pad, Dp(30)); // vc116⑬：顶部避让挖孔/状态栏+8dp 呼吸边；vc121 同类排查：底部随系统圆角让位（高圆角机型 24dp 仍压线）；vc131 老板令（「全部按照主面板位置」）：底部内距统一主面板 12dp 口径，24dp 退场——子页按钮行与设置页关闭行同屏同位；vc137 老板令：底部内距固定 20dp；vc139 老板令：底部按钮间距 20→30
+        box.SetPadding(SafeEdgePadPx(20), SafeTopInset(pad), SafeEdgePadPx(20), Dp(30)); // vc116⑬：顶部避让挖孔/状态栏+8dp 呼吸边；vc121 同类排查：底部随系统圆角让位（高圆角机型 24dp 仍压线）；vc131 老板令（「全部按照主面板位置」）：底部内距统一主面板 12dp 口径，24dp 退场——子页按钮行与设置页关闭行同屏同位；vc137 老板令：底部内距固定 20dp；vc139 老板令：底部按钮间距 20→30；vc155 老板令（12-08）：左右改 SafeEdgePadPx——避开挖孔且两侧留白一致
+        AttachSafeInsetListener(box, 20, pad, Dp(30)); // vc156 老板令：子页边距实时监听，横竖屏切换即时重算零闪烁
         box.SetBackgroundColor(InkTranslucency.PanelColor(this));
         var titleView = new TextView(this) { Text = title, TextSize = UiScale.Title };
         titleView.SetTextColor(InkTranslucency.TextPrimary(this));
@@ -1260,9 +1281,9 @@ public partial class MainActivity
         {
             var overlay = new FrameLayout(this) { Clickable = true };
             overlay.SetBackgroundColor(InkTranslucency.PanelColor(this));
-            int pad = Dp(UiScale.EdgePadDp);
             var box = new LinearLayout(this) { Orientation = Orientation.Vertical };
-            box.SetPadding(pad, SafeTopInset(Dp(10)), pad, Dp(30)); // vc116⑬：顶部避让挖孔/状态栏+8dp 呼吸边；vc121 同类排查：底部随系统圆角让位；vc131 老板令（「全部按照主面板位置」）：底部内距统一主面板 12dp 口径；vc137 老板令：底部内距固定 20dp；vc139 老板令：底部按钮间距 20→30
+            box.SetPadding(SafeEdgePadPx(20), SafeTopInset(Dp(10)), SafeEdgePadPx(20), Dp(30)); // vc116⑬：顶部避让挖孔/状态栏+8dp 呼吸边；vc121 同类排查：底部随系统圆角让位；vc131 老板令（「全部按照主面板位置」）：底部内距统一主面板 12dp 口径；vc137 老板令：底部内距固定 20dp；vc139 老板令：底部按钮间距 20→30；vc155 老板令（12-08）：左右改 SafeEdgePadPx——避开挖孔且两侧留白一致
+            AttachSafeInsetListener(box, 20, Dp(10), Dp(30)); // vc156 老板令：子页边距实时监听，横竖屏切换即时重算零闪烁
             overlay.AddView(box, new FrameLayout.LayoutParams(-1, -1));
 
             // topbar：标题 + 三常驻钮（📄📁🗑）。vc117 令11：左上角「←」全删，统一底部「关闭」行收页
@@ -1468,9 +1489,9 @@ public partial class MainActivity
         {
             var overlay = new FrameLayout(this) { Clickable = true };
             overlay.SetBackgroundColor(InkTranslucency.PanelColor(this));
-            int pad = Dp(UiScale.EdgePadDp);
             var box = new LinearLayout(this) { Orientation = Orientation.Vertical };
-            box.SetPadding(pad, SafeTopInset(Dp(10)), pad, Dp(30)); // vc116⑬：顶部避让挖孔/状态栏+8dp 呼吸边；vc121 同类排查：底部随系统圆角让位；vc131 老板令（「全部按照主面板位置」）：底部内距统一主面板 12dp 口径；vc137 老板令：底部内距固定 20dp；vc139 老板令：底部按钮间距 20→30
+            box.SetPadding(SafeEdgePadPx(20), SafeTopInset(Dp(10)), SafeEdgePadPx(20), Dp(30)); // vc116⑬：顶部避让挖孔/状态栏+8dp 呼吸边；vc121 同类排查：底部随系统圆角让位；vc131 老板令（「全部按照主面板位置」）：底部内距统一主面板 12dp 口径；vc137 老板令：底部内距固定 20dp；vc139 老板令：底部按钮间距 20→30；vc155 老板令（12-08）：左右改 SafeEdgePadPx——避开挖孔且两侧留白一致
+            AttachSafeInsetListener(box, 20, Dp(10), Dp(30)); // vc156 老板令：子页边距实时监听，横竖屏切换即时重算零闪烁
             overlay.AddView(box, new FrameLayout.LayoutParams(-1, -1));
 
             // vc117 令11：页头「←」删，标题起头；底部统一「关闭」行收页
@@ -1688,7 +1709,8 @@ public partial class MainActivity
         {
             var box = new LinearLayout(this) { Orientation = Orientation.Vertical };
             int padAdv = Dp(24);
-            box.SetPadding(Dp(20), SafeTopInset(padAdv), Dp(20), Dp(30)); // vc116⑬：顶部避让挖孔/状态栏+8dp 呼吸边；vc121 同类排查：底部随系统圆角让位；vc131 老板令（「全部按照主面板位置」）：底部内距统一主面板 12dp 口径，24dp 退场；vc137 老板令：底部内距固定 20dp；vc138 老板令（「所有页面统一 左右一律20」）：左右 24→20（padAdv 保留供按钮内距），内部元素各自对齐不动；vc139 老板令：底部按钮间距 20→30
+            box.SetPadding(SafeEdgePadPx(20), SafeTopInset(padAdv), SafeEdgePadPx(20), Dp(30)); // vc116⑬：顶部避让挖孔/状态栏+8dp 呼吸边；vc121 同类排查：底部随系统圆角让位；vc131 老板令（「全部按照主面板位置」）：底部内距统一主面板 12dp 口径，24dp 退场；vc137 老板令：底部内距固定 20dp；vc138 老板令（「所有页面统一 左右一律20」）：左右 24→20（padAdv 保留供按钮内距），内部元素各自对齐不动；vc139 老板令：底部按钮间距 20→30；vc155 老板令（12-08）：左右改 SafeEdgePadPx——避开挖孔且两侧留白一致
+            AttachSafeInsetListener(box, 20, padAdv, Dp(30)); // vc156 老板令：子页边距实时监听，横竖屏切换即时重算零闪烁
             box.SetBackgroundColor(InkTranslucency.PanelColor(this)); // vc120 底色统一令：全应用一档（跟普通面板浅档）
             var title = new TextView(this) { Text = "进阶调优", TextSize = UiScale.Title };
             title.SetTextColor(InkTranslucency.TextPrimary(this));
@@ -1929,7 +1951,8 @@ public partial class MainActivity
             sheet.AddView(optsScroll, new LinearLayout.LayoutParams(-1, -2) { TopMargin = Dp(6) });
 
             overlay.AddView(sheet, new FrameLayout.LayoutParams(-1, -2)
-            { Gravity = GravityFlags.Bottom, LeftMargin = Dp(12), RightMargin = Dp(12), BottomMargin = Dp(12) }); // vc116⑯：弹层与底页隔断
+            { Gravity = GravityFlags.Bottom, LeftMargin = SafeEdgePadPx(12), RightMargin = SafeEdgePadPx(12), BottomMargin = Dp(12) }); // vc116⑯：弹层与底页隔断；vc155 老板令（12-08）：左右改 SafeEdgePadPx——避开挖孔且两侧留白一致
+            AttachSafeInsetMarginListener(sheet, 12, Dp(12)); // vc156 老板令：弹层左右边距实时监听，横竖屏切换即时重算零闪烁
             _advGearOverlay = overlay;
             UpdatePersistentReadoutVisibility(); // vc153：浮层开=常驻读数藏
             _root.AddView(overlay, new FrameLayout.LayoutParams(-1, -1));

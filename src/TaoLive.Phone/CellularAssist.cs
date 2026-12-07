@@ -126,10 +126,17 @@ public sealed class CellularAssist : IAsyncDisposable
         catch { return false; }   // 探测失败按无蜂窝走：宁可不辅助，不误触发流量
     }
 
+    /// <summary>isPlaying 上升沿账（双网并发取水，老板 2026-12-06 令）：起播沿主动并发取水。</summary>
+    private bool _wasPlaying;
+
     /// <summary>水位采样（读数泵秒级一拍）：按水位档决定蜂窝出手/退下（定稿条 3 滞回口径）。</summary>
     public void OnWaterSample(long? waterMs, bool isPlaying)
     {
+        // 上升沿（双网并发取水令）：起播即主动并发取水，不等水位跌破出手线；滞回线照旧
+        var rising = isPlaying && !_wasPlaying;
+        _wasPlaying = isPlaying;
         if (_disposed || !SharedSegmentLibrary.MasterEnabled || !HasCellular) { StopRoute(); return; }
+        if (rising && CellularNetworkOnline) _ = EnsureRouteAsync();   // 起播主动并发（单飞）
         if (!isPlaying) { StopRoute(); return; }
         var water = waterMs ?? AssistOffWaterMs;   // 读不出按有水走：不因读数缺口误开流量
         if (water >= AssistOffWaterMs) { StopRoute(); return; }   // WiFi 缓过来了，退下

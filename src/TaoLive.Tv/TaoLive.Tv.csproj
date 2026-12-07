@@ -8,15 +8,14 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <ApplicationId>com.taolive.tv</ApplicationId>
     <ApplicationVersion>4</ApplicationVersion>
-    <ApplicationDisplayVersion>2.0</ApplicationDisplayVersion>
+    <ApplicationDisplayVersion>1.0</ApplicationDisplayVersion>
     <AndroidApplication>true</AndroidApplication>
     <SupportedOSPlatformVersion>24</SupportedOSPlatformVersion>
     <_ExtraTrimmerArgs Condition="'$(Configuration)' == 'Release'">--action copy System.Collections --action copy System.Collections.Concurrent --action copy System.Collections.NonGeneric --action copy System.Collections.Specialized --action copy System.ComponentModel.TypeConverter --action copy System.Diagnostics.DiagnosticSource --action copy System.Diagnostics.Process --action copy System.IO.FileSystem.DriveInfo --action copy System.Linq --action copy System.Net.Http --action copy System.Net.HttpListener --action copy System.Net.NameResolution --action copy System.Net.Primitives --action copy System.Net.Requests --action copy System.Net.Security --action copy System.Net.WebProxy --action copy System.Private.Uri --action copy System.Private.Xml.Linq --action copy System.Security.Claims --action copy System.Security.Cryptography --action copy System.Text.Encodings.Web --action copy System.Text.Json --action copy System.Text.RegularExpressions --action copy System.Threading.Channels --action copy System.Runtime.Numerics</_ExtraTrimmerArgs>
-    <!-- RID 口径（双32内核，老板令 2026-12-04「电视是双32」）：默认双出 android-arm;android-x86——
-         arm 真机电视 + x86 模拟器/云机（x86_64 镜像 ABI 表含 x86，可直接安装）；
-         环境变量 TAOLIVE_TV_RIDS 保留为 CI 覆盖口，默认不再需要加挂——
+    <!-- RID 口径（老板 2026-12-05 令「重出」砍 x86 系）：默认单出 android-arm——arm 真机电视全覆盖，x86 电视几乎不存在；
+         64 位电视走 TAOLIVE_TV_RIDS=android-arm64 单出；环境变量 TAOLIVE_TV_RIDS 保留为 CI 覆盖口——
          不走 -p: 命令行传分号（MSBuild 命令行解析器拆值报 MSB1006，%3B 转义后仍 NETSDK1083，历史两轮失败坐实） -->
-    <RuntimeIdentifiers Condition="'$(TAOLIVE_TV_RIDS)' == ''">android-arm;android-x86</RuntimeIdentifiers>
+    <RuntimeIdentifiers Condition="'$(TAOLIVE_TV_RIDS)' == ''">android-arm</RuntimeIdentifiers>
     <RuntimeIdentifiers Condition="'$(TAOLIVE_TV_RIDS)' != ''">$(TAOLIVE_TV_RIDS)</RuntimeIdentifiers>
     <!-- 签名链纪律：道系安卓实包统一 C1 证书链（2026-11-07 总监抽查回灌）。缺此块 CI 用随机调试钥，
          与既有签名不同 → 老版卸不掉、新版装不上 → 桌面双图标（老板真机 2026-11-15 反馈根因之二） -->
@@ -33,14 +32,6 @@
   <ItemGroup>
     <!-- 电视版 AI 落地批（老板 2026-12-04 00:56 令「电视版Ai版落地，功能全面对齐手机端」）：
          引擎包（含 AI 优化站）接电视版播放链路，对齐手机端 vc27 引用口径 -->
-    <ProjectReference Include="../TaoAura.Video/TaoAura.Video.csproj" />
-  </ItemGroup>
-  <ItemGroup>
-    <!-- AI 模块（分树 2026-12-05，对齐手机端）：内核包装+JNI+模型+libtaoai.so 全在 TaoAi 模块内，引用即 AI 版全量；
-         纯 C# 站实现（增强器/判档账）在 TaoAi.Core；常规版分支删除本组引用与 src/TaoAi、src/TaoAi.Core
-         （分树口径：版本特有改动各提交各的分支） -->
-    <ProjectReference Include="../TaoAi/TaoAi.csproj" />
-    <ProjectReference Include="../TaoAi.Core/TaoAi.Core.csproj" />
   </ItemGroup>
   <ItemGroup>
     <!-- 界面层只挂适配层（Shim）、组合根（App）与安卓内核；
@@ -53,6 +44,7 @@
     <ProjectReference Include="../TaoLive.Session/TaoLive.Session.csproj" />
     <ProjectReference Include="../TaoLive.Data/TaoLive.Data.csproj" />
     <ProjectReference Include="../TaoLive.Kernel.Android/TaoLive.Kernel.Android.csproj" />
+    <ProjectReference Include="../TaoAura.Video/TaoAura.Video.csproj" />
     <ProjectReference Include="../TaoLive.Contracts/TaoLive.Contracts.csproj" />
     <ProjectReference Include="../TaoLive.Playback/TaoLive.Playback.csproj" />
   </ItemGroup>

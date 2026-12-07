@@ -72,11 +72,3 @@ void taoai_dispose(void* kernel)
     if (!kernel) return;
     delete static_cast<taoai::TaoAiKernel*>(kernel);
 }
-
-// 步进标记镜像口（2026-12-05 老板令「播放内核从进水到出画每一步都输出日志」）：
-// 托管渲染线程经此把最近一步写进 taoai_step_buf——原生崩溃转储 last_step 即含托管步进。
-void taoai_mark_step_c(const char* s)
-{
-    if (!s) return;
-    taoai::taoai_mark_step("%s", s);
-}

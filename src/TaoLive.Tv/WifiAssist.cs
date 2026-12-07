@@ -97,10 +97,17 @@ public sealed class WifiAssist : IAsyncDisposable
     /// <summary>双通道就绪：网线与 WiFi 同时在线（缺一条=单通道，辅助路不起不白拉）。</summary>
     public static bool DualChannelOnline => EthernetOnline && WifiNetworkOnline;
 
+    /// <summary>isPlaying 上升沿账（双网并发取水，老板 2026-12-06 令）：起播沿主动并发取水。</summary>
+    private bool _wasPlaying;
+
     /// <summary>水位采样（守卫泵 3 秒一拍）：按水位档决定辅路出手/退下（滞回口径对齐手机蜂窝辅助）。</summary>
     public void OnWaterSample(long? waterMs, bool isPlaying)
     {
+        // 上升沿（双网并发取水令）：起播即主动并发取水，不等水位跌破出手线；滞回线照旧
+        var rising = isPlaying && !_wasPlaying;
+        _wasPlaying = isPlaying;
         if (_disposed || !SharedSegmentLibrary.MasterEnabled || !DualChannelOnline) { StopRoute(); return; }
+        if (rising) _ = EnsureRouteAsync();   // 起播主动并发（单飞）
         if (!isPlaying) { StopRoute(); return; }
         var water = waterMs ?? AssistOffWaterMs;   // 读不出按有水走：不因读数缺口误起辅路
         if (water >= AssistOffWaterMs) { StopRoute(); return; }   // 主路缓过来了，退下

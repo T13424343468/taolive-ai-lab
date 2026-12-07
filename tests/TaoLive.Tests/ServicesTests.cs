@@ -396,8 +396,9 @@ public class ProbeSchedulerTests
     }
 
     [Fact]
-    public async Task 永久类连续三次失败判死拉黑并进复活队列()
+    public async Task 永久类连续三次失败判死不拉黑_指数退避重探()
     {
+        // 老板 2026-12-06 令「探活不拉黑」：失败只记 Dead+指数退避重探，永不写拉黑（原拉黑契约作废）
         var (svc, sources, queue, stats, handler, _) = Make();
         svc.MinGapPerOrigin = TimeSpan.Zero;   // 同源拉开不参与本用例（循环内连探同主机）
         var src = await AddSourceAsync(sources, queue, "http://src.example/dead");
@@ -410,9 +411,9 @@ public class ProbeSchedulerTests
                 queue.Rows[src.SourceId].DueAt = DateTimeOffset.UtcNow.AddMinutes(-1).ToString("O");
         }
 
-        Assert.True(src.Blacklisted);
         Assert.Equal(SourceStatus.Dead, src.Status);
-        Assert.True(queue.Rows.ContainsKey(src.SourceId));   // 复活队列 7 天
+        Assert.False(src.Blacklisted);                       // 探活不拉黑（新契约）
+        Assert.True(queue.Rows.ContainsKey(src.SourceId));   // 指数退避重探在队
     }
 
     [Fact]
@@ -650,8 +651,9 @@ public class ProbeSchedulerTests
     }
 
     [Fact]
-    public async Task ENDLIST假直播连续三轮拉黑清退()
+    public async Task ENDLIST假直播判永久类失败_不拉黑退避重探()
     {
+        // 老板 2026-12-06 令「探活不拉黑」：假直播按永久类失败记 Dead，不拉黑（原清退契约作废）
         var (svc, sources, queue, stats, handler, _) = Make();
         svc.MinGapPerOrigin = TimeSpan.Zero;
         var src = await AddSourceAsync(sources, queue, "http://src.example/vod.m3u8");
@@ -665,8 +667,9 @@ public class ProbeSchedulerTests
                 queue.Rows[src.SourceId].DueAt = DateTimeOffset.UtcNow.AddMinutes(-1).ToString("O");
         }
 
-        Assert.True(src.Blacklisted);            // 假直播按永久类清退
-        Assert.True(queue.Rows.ContainsKey(src.SourceId));   // 进复活队列低频重探
+        Assert.Equal(SourceStatus.Dead, src.Status);
+        Assert.False(src.Blacklisted);                       // 探活不拉黑（新契约）
+        Assert.True(queue.Rows.ContainsKey(src.SourceId));   // 指数退避重探在队
     }
 
     [Fact]

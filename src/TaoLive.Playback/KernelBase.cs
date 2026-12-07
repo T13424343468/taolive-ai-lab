@@ -52,10 +52,10 @@ public abstract class KernelBase : IPlayerKernel
         FirstFrameRendered?.Invoke(this, new FirstFrameEventArgs { RenderLatencyMs = latency });
     }
 
-    /// <summary>平台内核出错时调用：统一错误归因后转发。</summary>
-    protected void RaiseError(ErrorCode code, string message, bool decoderIssue = false)
+    /// <summary>平台内核出错时调用：统一错误归因后转发（internalRender=内部渲染类，判死改真分家口径）。</summary>
+    protected void RaiseError(ErrorCode code, string message, bool decoderIssue = false, bool internalRender = false)
         => ErrorOccurred?.Invoke(this, new KernelErrorEventArgs
-            { Code = code, Message = message, IsDecoderCapabilityIssue = decoderIssue });
+            { Code = code, Message = message, IsDecoderCapabilityIssue = decoderIssue, IsInternalRender = internalRender });
 
     /// <summary>平台内核缓冲变化时调用。</summary>
     protected void RaiseBuffering(BufferStats stats, bool isBuffering)

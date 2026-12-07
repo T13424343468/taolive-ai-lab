@@ -111,8 +111,20 @@ public static class AppHost
             Hub.Resources, http, gate));
         services.AddSingleton<ISettingsService>(new SettingsService(Hub.Settings));
         services.AddSingleton<IEpgService>(new EpgService(Hub.Epg));
-        services.AddSingleton<IProbeScheduler>(_ => new ProbeScheduler(
-            Hub.Sources, Hub.ProbeQueue, Hub.SourceStats, gate, http, scheduler: scheduler));
+        services.AddSingleton<IProbeScheduler>(sp =>
+        {
+            var probeScheduler = new ProbeScheduler(
+                Hub.Sources, Hub.ProbeQueue, Hub.SourceStats, gate, http, scheduler: scheduler);
+            // 后台运行档装配（老板 2026-12-06 令）：端壳生命周期经 RunProfile 切档，各处订阅即落档——
+            // 探活复探/抖动/退避、发令处闸组、取票冷却基础三处同步跟档，前后台切换零重启
+            RunProfile.Subscribe(background =>
+            {
+                probeScheduler.ApplyRunProfile(background);
+                scheduler.SetBackground(background);
+                global::TaoLive.Catalog.WebTicketDesk.SetBackgroundMode(background);
+            });
+            return probeScheduler;
+        });
 
         // L4 门面 + L2 会话
         services.AddSingleton<IChannelService>(sp => new ChannelService(
@@ -159,17 +171,19 @@ public static class AppHost
 
     private static CancellationTokenSource? _preheatCts;
 
-    /// <summary>启动错峰预热（4.3）：90 秒后预热常看 Top5。错峰=避开起播首帧与首批绿点；
-    /// 预热失败静默（进台走既有起播链路），InitAsync 幂等保证只排一次。</summary>
+    /// <summary>启动错峰预热（4.3）：90 秒后预热常看 Top5（后台运行档：App 已在后台则 45 秒）。
+    /// 错峰=避开起播首帧与首批绿点；预热失败静默（进台走既有起播链路），InitAsync 幂等保证只排一次。</summary>
     private static void StartHabitPreheat()
     {
         _preheatCts = new CancellationTokenSource();
         var ct = _preheatCts.Token;
+        // 后台运行档（老板 2026-12-06 令）：预热错峰前台 90s、后台 45s
+        var delaySec = RunProfile.IsBackground ? 45 : HabitPreheatDelaySec;
         _ = Task.Run(async () =>
         {
             try
             {
-                await Task.Delay(HabitPreheatDelaySec * 1000, ct).ConfigureAwait(false);
+                await Task.Delay(delaySec * 1000, ct).ConfigureAwait(false);
                 var ids = await Services.GetRequiredService<IWatchStatsService>()
                     .GetTopHabitChannelsAsync(HabitPreheatTopN, ct).ConfigureAwait(false);
                 await Services.GetRequiredService<IPreheatService>().WarmupAsync(ids, ct).ConfigureAwait(false);

@@ -110,6 +110,9 @@ public sealed class KernelErrorEventArgs : EventArgs
     public string Message { get; init; } = "";
     /// <summary>流为 HEVC 且解码能力不足时置 true，错误归因不与网络故障混报。</summary>
     public bool IsDecoderCapabilityIssue { get; init; }
+    /// <summary>内部渲染类归因（判死改真，老板 2026-12-06 令）：解码/渲染/音轨/DRM 类错误=本机内部问题，
+    /// 不与源/网络断联混报——会话层据此不进冷却账、不进致命连击账、不触发换屏/换线/换源自救。</summary>
+    public bool IsInternalRender { get; init; }
 }
 
 public sealed class BufferingEventArgs : EventArgs

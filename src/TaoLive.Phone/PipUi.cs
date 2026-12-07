@@ -1,4 +1,4 @@
-using Android.App;
+﻿using Android.App;
 using Android.Content;
 using Android.Graphics;
 using Android.Graphics.Drawables;
@@ -170,7 +170,7 @@ public partial class MainActivity
         // 过小即隐：缩完仍看不清（<1/4 整屏宽）就整块藏，不占画面；显隐单点跟 _pipReadoutHidden 账走
         _pipReadoutHidden = scale < 0.25f;
         UpdatePersistentReadoutVisibility();
-        CrashNet.Record($"[画中画] 常驻读数等比缩放 {scale:0.00}（小窗 {pipW}px / 整屏 {fullW}px，钉宽 {_pipReadoutPinnedWidth}px）{(_pipReadoutHidden ? "·过小已隐" : "")}");
+        // 日志瘦身令 2026-12-06：读数等比缩放属正常流程，不落账
     }
 
     /// <summary>挂 DecorView 布局监听（小窗期）：窗口尺寸一变即重算缩放，实现调整小窗大小实时跟缩。</summary>
@@ -224,6 +224,7 @@ public partial class MainActivity
             _persistentReadout.LayoutParameters = lpReset;
         }
         PositionPersistentReadout(); // 退出即按当前窗口重算黑区几何（防吃旧钉宽账）
+        UpdatePersistentReadoutVisibility(); // 退出小窗读数回场重判（老板 2026-12-05 令：小窗内全藏，退出即恢复全屏口径）
     }
 
     /// <summary>小窗 RemoteAction 接收器（定稿条目 4）：收到上一台/下一台广播走既有 SwitchChannel 链路。</summary>

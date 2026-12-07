@@ -1,4 +1,4 @@
-namespace TaoAura.Video;
+﻿namespace TaoAura.Video;
 
 /// <summary>
 /// 帧加工站接缝（分树改造 2026-12-05，老板令「共享底层只留中性缝，代码内部零 AI 概念」）：
@@ -47,9 +47,8 @@ public interface IAuraFrameStage : IDisposable
     /// <summary>档位读数（读数标记文案由实现侧定，共享底层只认字符串）。</summary>
     string TierText { get; }
 
-    /// <summary>加工一帧；返回 false=本帧未加工，帧照常交引擎（不吞帧）。
-    /// capW/capH=输出封顶盒（0,0=不封顶，输出跟源）；封顶时输出等比缩进盒。</summary>
-    bool EnhanceFrame(IntPtr frameBuf, int frameBytes, int srcW, int srcH, IntPtr outBuf, int outBytes, int capW, int capH, out int outW, out int outH);
+    /// <summary>加工一帧；返回 false=本帧未加工，帧照常交引擎（不吞帧）。</summary>
+    bool EnhanceFrame(IntPtr frameBuf, int frameBytes, int srcW, int srcH, IntPtr outBuf, int outBytes, out int outW, out int outH);
 
     /// <summary>合成一对帧出中间帧；返回 false=本帧不出中间帧（不吞帧）。</summary>
     bool BlendFrames(IntPtr rgbaA, IntPtr rgbaB, int w, int h, IntPtr outBuf, int outBytes);

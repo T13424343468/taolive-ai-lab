@@ -1,4 +1,4 @@
-using Android.Content;
+﻿using Android.Content;
 using Android.Graphics;
 using Android.Graphics.Drawables;
 using Android.Content.PM;
@@ -213,7 +213,16 @@ public partial class MainActivity
             // vc129 老板令（2026-11-28「上下都居中 左右贴画面缘往外留边距」拍板）：横屏两条对称落位——
             // 都垂直居中；亮度条贴画面左缘外侧、音量条贴画面右缘外侧，各留 8dp。不再按黑区居中、
             // 不再避孔（vc128 顶对齐避孔口径退场；真实孔径若切条真机见再调）。
+            // vc156 老板令（2026-12-08「所有页面需要避让的是否避让，避让距离一致」）：全屏画面延伸进
+            // 孔区时条不得探入——外缘一律让开挖孔+2dp 呼吸边（vc129「真机见再调」的兑现），无孔退回 8dp。
             int margin = UiScale.Px(8);
+            int holeEdge = 0;
+            if (OperatingSystem.IsAndroidVersionAtLeast(30) && Window!.DecorView!.RootWindowInsets is { } hins)
+            {
+                var hcut = hins.GetInsets(WindowInsets.Type.DisplayCutout());
+                int hole = Math.Max(hcut.Left, hcut.Right);
+                if (hole > 0) holeEdge = hole + UiScale.Px(2);
+            }
             int effW = barW > 0 ? barW : UiScale.Px(28 + HudTrackWidthDp + 28); // 面板宽=左右padding+轨道宽
             int videoLeft = _videoView is { } vv && vv.Width > 0 ? vv.Left : 0;
             int screenW = Resources!.DisplayMetrics!.WidthPixels;
@@ -221,16 +230,16 @@ public partial class MainActivity
             lp.TopMargin = 0; lp.LeftMargin = 0; lp.RightMargin = 0;
             if (left)
             {
-                // 条右缘=画面左缘−8dp；画面未布局兜底贴屏左 8dp
+                // 条右缘=画面左缘−8dp；画面未布局兜底贴屏左 8dp；外缘再让开挖孔+2dp
                 lp.Gravity = GravityFlags.CenterVertical | GravityFlags.Left;
-                lp.LeftMargin = Math.Max(videoLeft - margin - effW, UiScale.Px(8));
+                lp.LeftMargin = Math.Max(Math.Max(videoLeft - margin - effW, UiScale.Px(8)), holeEdge);
             }
             else
             {
-                // 条左缘=画面右缘+8dp；黑区窄于条兜底贴屏右 8dp
+                // 条左缘=画面右缘+8dp；黑区窄于条兜底贴屏右 8dp；外缘再让开挖孔+2dp
                 lp.Gravity = GravityFlags.CenterVertical | GravityFlags.Right;
                 int rightGap = screenW - videoRight;
-                lp.RightMargin = rightGap > margin + effW ? rightGap - margin - effW : UiScale.Px(8);
+                lp.RightMargin = Math.Max(rightGap > margin + effW ? rightGap - margin - effW : UiScale.Px(8), holeEdge);
             }
         }
         else
@@ -350,6 +359,23 @@ public partial class MainActivity
         // vc142 老板令（2026-11-28 18:26「补10的上下间距」）：内缩撤除吃掉了上下各 10dp 视觉间距，
         // 条级上下内距 10/6→20/16 补回（左右不动，左右账走让位线）。
         _controlBar.SetPadding(0, UiScale.Dp(20), 0, UiScale.Dp(16));
+        // vc156 老板令（2026-12-08「不止设置页，所有页面需要避让的是否避让，避让距离一致」）：控制条
+        // 行内 20dp 边线是 vc141 校准账不动；条级补「超出量」内距 = max(0, 挖孔+2dp − 20dp)，
+        // 内容边 = max(20dp, 挖孔+2dp)，与设置页 SafeEdgePadPx 同口径。实时监听零闪烁：值未变不调。
+        void ApplyControlBarInsets(WindowInsets ins)
+        {
+            int extra = 0;
+            if (OperatingSystem.IsAndroidVersionAtLeast(30))
+            {
+                var cut = ins.GetInsets(WindowInsets.Type.DisplayCutout());
+                int hole = Math.Max(cut.Left, cut.Right);
+                if (hole > 0) extra = Math.Max(0, hole + UiScale.Px(2) - UiScale.Dp(20));
+            }
+            if (_controlBar is { } bar && (bar.PaddingLeft != extra || bar.PaddingRight != extra))
+                bar.SetPadding(extra, UiScale.Dp(20), extra, UiScale.Dp(16));
+        }
+        _controlBar.SetOnApplyWindowInsetsListener(new SafeInsetListener(ApplyControlBarInsets));
+        if (Window!.DecorView!.RootWindowInsets is { } rootIns) ApplyControlBarInsets(rootIns); // 附着即算，首帧就位
         _controlBar.Background = InkTranslucency.PanelBgWithBottomCorner(this, BottomCornerRadiusPx());
         _controlBar.Elevation = UiScale.Px(3); // 瓷釉令：沉投影托体积（静态 elevation，非实时模糊）
 

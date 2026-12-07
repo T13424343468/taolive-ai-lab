@@ -132,9 +132,10 @@ public static class AdvancedTuning
     public const long DefaultStartWatermarkMs = 7_000; // 老板 12-04 令：起播出画加 7 秒档并设为默认选中
     public const long DefaultOngoingWatermarkMs = 60_000;
     public const long DefaultMaxBufferMs = MaxBufferUnlimitedSentinelMs;
-    // 统一发令处饥饿提升阈值（老板 2026-12-02 拍板「60s/120s 同意且要加旋钮」）：探活道 60 秒、预热/订阅道 120 秒
-    public const int DefaultStarveProbeSec = 60;
-    public const int DefaultStarvePreheatSec = 120;
+    // 统一发令处饥饿提升阈值（老板 2026-12-02 拍板「60s/120s 同意且要加旋钮」；
+    // 2026-12-06 道序调整令对调：预取道 60 秒、探活道 120 秒）
+    public const int DefaultStarveProbeSec = 120;
+    public const int DefaultStarvePreheatSec = 60;
     /// <summary>缓冲上限「不限制」档哨兵：0=不设上限（内核转 int.MaxValue + 内存软顶兜底）。</summary>
     public const long MaxBufferUnlimitedSentinelMs = 0;
 
@@ -349,6 +350,74 @@ public class WatchTimeLedger
                 _dirty = false;
             }
             File.WriteAllText(Path.Combine(_dir, "watch_time.json"),
+                System.Text.Json.JsonSerializer.Serialize(copy));
+        }
+        catch { /* 落盘失败下轮再试 */ }
+    }
+}
+
+/// <summary>换台亲和账本（优化5，老板令「预取按亲和性加权」）：进程级一本账，记 from→to 换台转移
+/// 计数并落盘（switch_affinity.json）；邻台预取消费此账——常一起看的台按转移频次加权先取票，
+/// 观看习惯决定预取次序。记账点=WatchArm 换台沿（真实观看转移，非空态跳转）。</summary>
+public class SwitchAffinityLedger
+{
+    private readonly object _gate = new();
+    private Dictionary<string, Dictionary<string, int>> _edges = new();  // from → (to → 次数)
+    private readonly string _dir;
+    private bool _dirty;
+
+    public SwitchAffinityLedger(string dir) => _dir = dir;
+
+    public async Task LoadAsync()
+    {
+        try
+        {
+            var path = Path.Combine(_dir, "switch_affinity.json");
+            if (!File.Exists(path)) return;
+            var json = await File.ReadAllTextAsync(path).ConfigureAwait(false);
+            var data = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, Dictionary<string, int>>>(json);
+            if (data is null) return;
+            lock (_gate) _edges = data;
+        }
+        catch { /* 账本坏按空账跑 */ }
+    }
+
+    public void Record(string fromEpgKey, string toEpgKey)
+    {
+        if (string.IsNullOrEmpty(fromEpgKey) || string.IsNullOrEmpty(toEpgKey) || fromEpgKey == toEpgKey) return;
+        lock (_gate)
+        {
+            if (!_edges.TryGetValue(fromEpgKey, out var targets))
+                _edges[fromEpgKey] = targets = new Dictionary<string, int>();
+            targets[toEpgKey] = targets.TryGetValue(toEpgKey, out var v) ? v + 1 : 1;
+            _dirty = true;
+        }
+    }
+
+    /// <summary>取某台的亲和目标快照（按转移频次降序，最多 take 条）：预取按此排序加权。</summary>
+    public List<(string ToEpgKey, int Count)> SnapshotFor(string fromEpgKey, int take = 4)
+    {
+        lock (_gate)
+        {
+            if (string.IsNullOrEmpty(fromEpgKey) || !_edges.TryGetValue(fromEpgKey, out var targets)) return new();
+            return targets.OrderByDescending(kv => kv.Value).Take(take)
+                .Select(kv => (kv.Key, kv.Value)).ToList();
+        }
+    }
+
+    public void Flush(long nowMs) { if (_dirty) FlushNow(); }
+    public void FlushNow()
+    {
+        try
+        {
+            Dictionary<string, Dictionary<string, int>> copy;
+            lock (_gate)
+            {
+                if (!_dirty) return;
+                copy = new Dictionary<string, Dictionary<string, int>>(_edges);
+                _dirty = false;
+            }
+            File.WriteAllText(Path.Combine(_dir, "switch_affinity.json"),
                 System.Text.Json.JsonSerializer.Serialize(copy));
         }
         catch { /* 落盘失败下轮再试 */ }

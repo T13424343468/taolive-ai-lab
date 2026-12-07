@@ -34,19 +34,15 @@ COMMON_FLAGS="-g -DANDROID -fdata-sections -ffunction-sections -funwind-tables -
 if [ "$ABI" = "armv7" ]; then
   COMMON_FLAGS="$COMMON_FLAGS -march=armv7-a -mthumb"
 fi
-QNN_FLAGS=""
-if [ -n "$TAOAI_QNN_SDK" ] && [ "$ABI" = "arm64" ]; then
-  QNN_FLAGS="-DTAOAI_WITH_QNN -I$TAOAI_QNN_SDK/include/QNN"
-fi
 INCLUDES="-I$SRC -isystem $NCNN/include/ncnn"
 LINK_FLAGS="-fPIC -g -DANDROID -fdata-sections -ffunction-sections -funwind-tables -fstack-protector-strong -no-canonical-prefixes -D_FORTIFY_SOURCE=2 -Wformat -Werror=format-security -O3 -DNDEBUG -static-libstdc++ -Wl,--build-id=sha1 -Wl,--no-rosegment -Wl,--no-undefined-version -Wl,--fatal-warnings -Wl,--no-undefined -Qunused-arguments -Wl,-z,max-page-size=16384 -Wl,--gc-sections"
 
 mkdir -p "$BUILD/CMakeFiles/taoai_kernel.dir/src"
 OBJS=""
-for f in taoai_kernel.cpp taoai_warp.cpp taoai_qnn.cpp taoai_audio.cpp taoai_c_api.cpp taoai_jni.cpp; do
+for f in taoai_kernel.cpp taoai_warp.cpp taoai_c_api.cpp taoai_jni.cpp; do
   OBJ="$BUILD/CMakeFiles/taoai_kernel.dir/src/${f}.o"
   echo "[compile] $f"
-  "$CLANGXX" $TARGET --sysroot="$NDK/sysroot" $COMMON_FLAGS $QNN_FLAGS $INCLUDES -Dtaoai_kernel_EXPORTS -c "$SRC/$f" -o "$OBJ"
+  "$CLANGXX" $TARGET --sysroot="$NDK/sysroot" $COMMON_FLAGS $INCLUDES -Dtaoai_kernel_EXPORTS -c "$SRC/$f" -o "$OBJ"
   OBJS="$OBJS $OBJ"
 done
 

@@ -55,10 +55,12 @@ public sealed class FeedSyncService : IFeedSyncService
         try
         {
             // 统一发令处（老板 2026-12-02 拍板）：订阅进 Feed 道排队，播放优先、严格道序；
+            // 同源锁按订阅源主机排队（并发量定稿，老板 2026-12-06 令「道内同服务器排队」）；
             // 未装配发令处按旧闸走（测试桩兼容）：拿不到闸本轮跳过，下轮再刷（状态不动，不算失败）
             IDisposable lease;
             if (_scheduler is { } sched)
-                lease = await sched.AcquireAsync(OutboundScheduler.Lane.Feed, ct).ConfigureAwait(false);
+                lease = await sched.AcquireAsync(OutboundScheduler.Lane.Feed, ct,
+                    ProbeScheduler.OriginKey(feed.Url)).ConfigureAwait(false);
             else if (!_gate.TryAcquire("feed_sync", out var l))
                 return;
             else lease = l;

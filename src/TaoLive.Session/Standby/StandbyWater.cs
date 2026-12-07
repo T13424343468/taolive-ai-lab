@@ -51,6 +51,8 @@ public sealed class StandbyWater : IAsyncDisposable
     private string? _lastManifestBody;
     private string? _lastKeyLine;                       // 最近清单里的加密头（喂水清单重建用，改写指向本地）
     private int _targetDurationSec;                     // 喂水清单 TARGETDURATION（见过的最大分片秒数）
+    private bool _depositChecked;                       // 共享水认证账：本路由是否已过源级认证闸（一源一验）
+    private bool _depositBlocked;                       // 认证未过：该路由终身不 Deposit（只准自播）
     private readonly List<BufferedSegment> _window = new();  // 喂水滑动窗口（拍板 B）：暴露给内核的分片账
     private long _mediaSequence;                        // 喂水清单 MEDIA-SEQUENCE（窗口头淘汰递增）
     private long _feedWindowMs = DefaultFeedWindowMs;   // 喂水窗口毫秒（换屏前由会话层按旧播放深度对齐）
@@ -129,11 +131,17 @@ public sealed class StandbyWater : IAsyncDisposable
 
     private async Task RunLoopAsync(CancellationToken ct)
     {
+        // 攒水自适应轮询（老板 2026-12-06 04:4x 令「同意」）：有新片→马上拉下一轮（追头不停）；
+        // 无新片→空转间隔 500ms 起步逐次翻倍、封顶 2 秒（防 CDN 风控，最坏每路每秒 2 次清单请求）。
+        // 封顶取 PollIntervalMs 与 2 秒的较小值：测试注入短窗照常生效。
+        var idleCapMs = Math.Min(_options.PollIntervalMs, 2_000);
+        var idleDelayMs = Math.Min(500, idleCapMs);
         while (!ct.IsCancellationRequested && !_dead)
         {
+            var hasNew = false;
             try
             {
-                await PollManifestAsync(ct).ConfigureAwait(false);
+                hasNew = await PollManifestAsync(ct).ConfigureAwait(false);
                 Interlocked.Exchange(ref _failStreak, 0);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
@@ -145,12 +153,19 @@ public sealed class StandbyWater : IAsyncDisposable
                     return;
                 }
             }
-            try { await Task.Delay(TimeSpan.FromMilliseconds(_options.PollIntervalMs), _clock, ct).ConfigureAwait(false); }
+            if (hasNew)
+            {
+                idleDelayMs = Math.Min(500, idleCapMs);   // 有新片：空转账归位，下一轮立即拉
+                continue;
+            }
+            try { await Task.Delay(TimeSpan.FromMilliseconds(idleDelayMs), _clock, ct).ConfigureAwait(false); }
             catch (OperationCanceledException) { return; }
+            if (idleDelayMs < idleCapMs) idleDelayMs = Math.Min(idleCapMs, idleDelayMs * 2);   // 无新片：逐次翻倍封顶
         }
     }
 
-    private async Task PollManifestAsync(CancellationToken ct)
+    /// <summary>清单轮询：返回本轮是否有新分片入账（自适应轮询判据）。</summary>
+    private async Task<bool> PollManifestAsync(CancellationToken ct)
     {
         var body = await FetchTextAsync(new Uri(_source.Url), ct).ConfigureAwait(false);
         if (body.Contains("#EXT-X-ENDLIST", StringComparison.Ordinal))
@@ -158,7 +173,8 @@ public sealed class StandbyWater : IAsyncDisposable
         _lastManifestBody = body;
         var baseUri = new Uri(_source.Url);
         var segments = HlsParser.ParseSegments(body, baseUri);
-        if (segments.Count == 0) return;
+        if (segments.Count == 0) return false;
+        var hasNew = false;
 
         lock (_lock)
         {
@@ -182,11 +198,14 @@ public sealed class StandbyWater : IAsyncDisposable
                 _buffer.Enqueue(buffered);
                 AppendWindowLocked(buffered);
                 _options.Library?.NotePdt(seg.OriginUrl, seg.PdtSec, seg.DurationMs);   // 跨源对齐账（定稿条 6）
+                hasNew = true;
             }
         }
         await FillBufferAsync(ct).ConfigureAwait(false);
         UpdateWater();
         CheckReady();
+        TrimToMaintain();   // 保水维持档（老板 12-06 令）：就绪判定后裁旧，水位维持起播线不追 24MB 全满
+        return hasNew;
     }
 
     /// <summary>喂水窗口入账+裁剪（拍板 B）：窗口暴露给内核，超窗从头淘汰并递增 MEDIA-SEQUENCE，
@@ -206,7 +225,9 @@ public sealed class StandbyWater : IAsyncDisposable
         }
     }
 
-    /// <summary>按序抓分片入环形缓冲：字节顶到上限即停（有多少灌多少，全速不设慢速档——老板令 21:52）。</summary>
+    /// <summary>按序抓分片入环形缓冲：字节顶到上限即停（有多少灌多少，全速不设慢速档——老板令 21:52）。
+    /// 共享水认证闸（老板 2026-12-06 令）：首次入库前源级内容认证（三帧两票），验不过该路由终身
+    /// 不入库只准自播；未装配钩子/取帧失败一律放行（不挡播放）。</summary>
     private async Task FillBufferAsync(CancellationToken ct)
     {
         List<BufferedSegment> pending;
@@ -220,12 +241,45 @@ public sealed class StandbyWater : IAsyncDisposable
             ct.ThrowIfCancellationRequested();
             var data = await _fetcher(new Uri(seg.OriginUrl), StandbyWater.ParseHeaders(_source.Headers), ct)
                 .ConfigureAwait(false);
-            _options.Library?.Deposit(seg.OriginUrl, data, seg.DurationMs, seg.PdtSec);   // 共享段库（定稿条 6）：备道进水喂主画面
+            if (_options.Library is not null && !_depositBlocked && !_depositChecked)
+            {
+                _depositChecked = true;   // 一源一验：认证一次管一个源生命周期，不逐段验
+                _depositBlocked = !await ContentCertify.ShouldDepositAsync(_source.Url).ConfigureAwait(false);
+                if (_depositBlocked)
+                    SessionTrace.Emit($"[共享水] 源级认证未过，该路由只准自播不入共享库：{_source.Url}");
+            }
+            if (_options.Library is not null && !_depositBlocked)
+                _options.Library.Deposit(seg.OriginUrl, data, seg.DurationMs, seg.PdtSec);   // 共享段库（定稿条 6）：备道进水喂主画面
             lock (_lock)
             {
                 if (!_segmentBytes.TryAdd(seg.ProxyId, data)) continue;
                 _bufferedBytes += data.Length;
                 EvictOldestLocked();
+            }
+        }
+    }
+
+    /// <summary>保水维持档裁旧（老板 2026-12-06 04:3x 令「保水按水位」）：WaterMaintainMs&gt;0 时启用——
+    /// 抓新照常贴头，抓后从缓冲头逐出已抓旧段（字节回账）直至已抓水位 ≤ 维持线；未抓旧段一并逐账
+    /// 防无限积压（_originByProxyId 保留，内核按需拉取兜底）。就绪判定在先（CheckReady），裁旧不撤就绪账。</summary>
+    private void TrimToMaintain()
+    {
+        if (_options.WaterMaintainMs <= 0) return;
+        lock (_lock)
+        {
+            while (_buffer.Count > 1)
+            {
+                long water = 0;
+                foreach (var b in _buffer)
+                    if (_segmentBytes.ContainsKey(b.ProxyId)) water += b.DurationMs;
+                if (water <= _options.WaterMaintainMs) break;
+                var head = _buffer.Peek();
+                if (_segmentBytes.TryGetValue(head.ProxyId, out var data))
+                {
+                    _bufferedBytes -= data.Length;
+                    _segmentBytes.Remove(head.ProxyId);
+                }
+                _buffer.Dequeue();   // _originByProxyId 保留：按需拉取兜底
             }
         }
     }
@@ -530,6 +584,12 @@ public sealed class StandbyWaterOptions
     /// <summary>共享段库（多源叠加加速定稿条 6）：备道拉到的段入库喂主画面；null=不入库（旧口径）。
     /// 可写：会话层建池时按频道注入（共享段库实例由库注册表按频道发放）。</summary>
     public SharedSegmentLibrary? Library { get; set; }
+    /// <summary>保水维持线（毫秒，老板 2026-12-06 令「保水按水位」）：&gt;0 启用维持档——设备开启期间
+    /// 水位不低于此线（=起播水位线），低于即续拉、贴头不裁旧追新，不追 24MB 全满；0=关（旧口径）。</summary>
+    public long WaterMaintainMs { get; set; }
+    /// <summary>保水维持档总开关（端壳按网络类型置位：手机非计量网开、电视网线/WiFi 恒开；
+    /// 蜂窝计量网不适用省流量口径不变）。会话层建池时据此把 WaterMaintainMs 置为起播水位线。</summary>
+    public static bool MaintainDefaultStandby { get; set; }
 }
 
 /// <summary>HLS 媒体清单极简解析（媒体清单口径，主清单另择路）。</summary>

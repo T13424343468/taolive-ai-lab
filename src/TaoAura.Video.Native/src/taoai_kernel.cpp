@@ -10,15 +10,8 @@
 #include "taoai_warp.h" // IFRNet 自定义 Warp 层（2026-12-05 闪退修复批：模型含 8 处 ifrnet.Warp，缺层=装载半态→前向段错误）
 #include <cmath>
 #include <cstring>
-#include <cstdio>
-#include <cstdarg>
 #include <string>
 #include <vector>
-
-#ifdef __ANDROID__
-#include <dlfcn.h> // dladdr 自定位 libtaoai.so 目录（QNN 运行库同目录）
-#endif
-#include <sys/prctl.h> // 线程名（步进标记前缀；x86 冒烟同为 Linux 亦可）
 
 #include "net.h"       // ncnn
 #include "gpu.h"       // ncnn（VULKAN=OFF 编译时仅头文件依赖，运行时走 CPU）
@@ -35,29 +28,7 @@
 #define TAOAI_LOGE(...) do { fprintf(stderr, "[TaoAI][E] " __VA_ARGS__); fprintf(stderr, "\n"); } while (0)
 #endif
 
-// —— 步进标记（2026-12-05 老板令「每一步都输出日志+单独异常处理」）——
-// 内核每走一步刷新；崩溃自捕获落盘时带上，真机崩溃文件直接写明崩在哪一步。
-// 全平台定义（安卓/沙箱冒烟共用）；崩溃转储只读，撕裂可接受，精确归因以 PC 回溯为准。
-// 定义在 namespace taoai 内（与 taoai_kernel.h 声明同空间，jni/audio/c_api 按限定名引用）。
-
 namespace taoai {
-
-char taoai_step_buf[160] = "boot";
-void taoai_mark_step(const char* fmt, ...)
-{
-    // 线程名前缀（2026-12-05 一次性埋点令）：音视频两线程共用单槽，槽里带线程名防互踩误读
-    static thread_local char tname[16] = {0};
-    if (!tname[0]) prctl(PR_GET_NAME, tname);
-    int n = snprintf(taoai_step_buf, sizeof(taoai_step_buf), "%s|", tname);
-    if (n < 0 || n >= (int)sizeof(taoai_step_buf)) return;
-    va_list ap;
-    va_start(ap, fmt);
-    vsnprintf(taoai_step_buf + n, sizeof(taoai_step_buf) - (size_t)n, fmt, ap);
-    va_end(ap);
-}
-
-// dladdr 锚点（成员函数指针不可转 void*，用库内自由函数定位 libtaoai.so 路径）
-static void taoai_anchor() {}
 
 // IFRNet 插帧网（2026-12-05 换装）：官方 ncnn 端侧包直出中间帧，无需自定义层；
 // RIFE 的 TaoWarp 流场后处理层随 RIFE 一并退位（定稿：清理掉备替换的模型）。
@@ -76,11 +47,8 @@ bool TaoAiKernel::init(const char* asset_dir, int num_threads)
     // GPU 全开（老板 2026-12-04 令「根据设备能力有就都开」）：设备有 Vulkan 就开 GPU 推理，
     // 半精度随 GPU/CPU 支持自动启用。装载后跑 GPU 自检（64x64 小帧直进）：
     // 自检不过（驱动异常/显存不足）自动回 CPU 重装——18:44 令「不支持的自动走 CPU 兜底」落实现。
-    // 2026-12-05 12:3x 全 CPU 止血令：v37 插帧回 CPU 后真机仍崩（老板实锤装的就是 v37），
-    // 且 12:34:47 那次崩在超分首帧内核调用内（插帧未跑）——崩点漂移，共同因素只剩 Vulkan。
-    // 本批 Vulkan 整个不碰（探测直接置 false），超分走 ncnn CPU/NPU(QNN)；Vulkan 修复另立挂账。
 #if NCNN_VULKAN
-    if (false) // 止血：禁用 Vulkan 探测，全 CPU/NPU 运行
+    if (ncnn::get_gpu_count() > 0)
     {
         int dev = ncnn::get_default_gpu_index();
         if (dev >= 0)
@@ -94,33 +62,6 @@ bool TaoAiKernel::init(const char* asset_dir, int num_threads)
     if (!load_nets(_asset_dir, num_threads)) return false;
     _inited = true; // 自检走 process_frame_unlocked 需在位；后续失败回退不回滚此旗（dispose 统一管）
 
-    // NPU(Hexagon) 通路（2026-12-05 老板令必选项）：QNN 量化上下文随包（span2x_qnn.ctx），
-    // 运行库随包（libQnnHtp*.so 与 libtaoai.so 同目录，dladdr 自定位）。装载失败回落 ncnn 不劣化。
-#ifdef __ANDROID__
-    {
-        Dl_info info{};
-        if (dladdr((void*)&taoai_anchor, &info) && info.dli_fname)
-        {
-            std::string lib_dir = info.dli_fname;
-            auto slash = lib_dir.rfind('/');
-            if (slash != std::string::npos) lib_dir = lib_dir.substr(0, slash + 1);
-            std::string ctx = _asset_dir + "/span2x_qnn.ctx";
-            if (_qnn.init(lib_dir.c_str(), ctx.c_str()))
-            {
-                // 直接置位（2026-12-05 全接线批）：Npu2x 档已接线（process_frame_unlocked 按真实倍率
-                // 出 2x 输出），上下文倍率不符时 Npu2x 档运行时落回 Sd320 行为，不再 init 期卡门禁
-                // （旧 ratio==4 门禁致 NPU 从未真正生效，真机日志无 NPU 行同根）。
-                _npu = true;
-                TAOAI_LOGI("NPU(Hexagon) ready, SR ratio %dx (Npu2x 档走 NPU，倍率不符自动落 Sd320)", _qnn.out_ratio());
-            }
-            else
-            {
-                TAOAI_LOGI("NPU unavailable, fallback to ncnn (%s)", _qnn.last_error().c_str());
-            }
-        }
-    }
-#endif
-
     // GPU 自检（18:44 令欠账收口）：小帧真跑一遍超分链路，GPU 推理失败即回 CPU 重装，绝不让 AI 带崩播放
     if (_gpu)
     {
@@ -129,7 +70,7 @@ bool TaoAiKernel::init(const char* asset_dir, int num_threads)
         std::vector<unsigned char> test_out((size_t)tw * th * 4 * 16, 0);
         int ow = 0, oh = 0;
         bool ok = process_frame_unlocked(test_in.data(), tw * 4, tw, th, test_out.data(),
-                                         (tw * 4) * 4, &ow, &oh, Level::Full, 0, 0);
+                                         (tw * 4) * 4, &ow, &oh, Level::Full);
         if (!ok)
         {
             TAOAI_LOGE("GPU self-test failed, fallback to CPU (rebuild nets)");
@@ -180,14 +121,11 @@ bool TaoAiKernel::load_nets(const std::string& dir, int num_threads)
     // 2026-12-05 闪退修复批冒烟实锤：局部池分配器在提取器析构时仍有产出未归还（FATAL ERROR
     // pool allocator destroyed too early）——改用网级池（随网存活，生命周期覆盖全部提取器用法）。
     _fi_net->opt.use_local_pool_allocator = false;
-    // 2026-12-05 老板令「不要保守」曾令插帧网照超分网同口径走 GPU——真机实锤该口径即崩：
-    // vc28 两轮真机日志（12:01:42–12:01:56、12:02:01–12:02:08）均崩在首次 BlendFrames/内核
-    // Interpolate 调用（换票后新画面=首次插帧），超分 GPU 前向正常；CPU 路径 ASAN 全绿
-    // （x86 冒烟 interpolate ok 320x180 + SMOKE_PASS）。根因=IFRNet 在 Adreno 750 上首次
-    // Vulkan 前向即崩，GPU 修复另立挂账。本批止血：插帧网强制回 CPU，超分网保持 GPU 不动；
-    // CPU 插帧若慢由调速器爆帧快关兜底（AuraAiEnhancer.TryInterpolate 关轨+周期探测回升）。
+    // 2026-12-05 老板令「不要保守」：插帧网照超分网同口径走 GPU（设备有 Vulkan 就开），
+    // Warp 层官方 Vulkan 前向兜住 GPU 路径；无 Vulkan 设备自动回 CPU 前向（官方同款）。
 #if NCNN_VULKAN
-    _fi_net->opt.use_vulkan_compute = false; // 2026-12-05 止血令：插帧网回 CPU，GPU 修复挂账
+    _fi_net->opt.use_vulkan_compute = _gpu;
+    if (_gpu) _fi_net->set_vulkan_device(_gpu_index);
 #endif
     _fi_net->register_custom_layer("ifrnet.Warp", Warp_layer_creator);
     if (_fi_net->load_param((dir + "/ifrnet.param").c_str())) goto fail;
@@ -284,130 +222,19 @@ ncnn::Mat TaoAiKernel::downscale_planar(const ncnn::Mat& in, int target_w)
     return out;
 }
 
-// RGBA 盒式缩样（面积均值，2026-12-05 输出封顶用：NPU 路 2× 输出钳到封顶盒）
-static void downscale_rgba(const unsigned char* src, int sw, int sh, unsigned char* dst, int dw, int dh)
-{
-    for (int y = 0; y < dh; y++)
-    {
-        int sy0 = (int)((float)y * sh / dh);
-        int sy1 = (int)((float)(y + 1) * sh / dh);
-        if (sy1 <= sy0) sy1 = sy0 + 1;
-        unsigned char* d = dst + (size_t)y * dw * 4;
-        for (int x = 0; x < dw; x++)
-        {
-            int sx0 = (int)((float)x * sw / dw);
-            int sx1 = (int)((float)(x + 1) * sw / dw);
-            if (sx1 <= sx0) sx1 = sx0 + 1;
-            int acc[3] = {0, 0, 0};
-            for (int sy = sy0; sy < sy1; sy++)
-            {
-                const unsigned char* row = src + (size_t)sy * sw * 4;
-                for (int sx = sx0; sx < sx1; sx++)
-                {
-                    acc[0] += row[(size_t)sx * 4];
-                    acc[1] += row[(size_t)sx * 4 + 1];
-                    acc[2] += row[(size_t)sx * 4 + 2];
-                }
-            }
-            int n = (sx1 - sx0) * (sy1 - sy0);
-            d[(size_t)x * 4 + 0] = (unsigned char)(acc[0] / n);
-            d[(size_t)x * 4 + 1] = (unsigned char)(acc[1] / n);
-            d[(size_t)x * 4 + 2] = (unsigned char)(acc[2] / n);
-            d[(size_t)x * 4 + 3] = 255;
-        }
-    }
-}
-
 bool TaoAiKernel::process_frame(const unsigned char* rgba, int stride, int src_w, int src_h,
-                                unsigned char* out_rgba, int out_stride, int* out_w, int* out_h, Level level,
-                                int cap_w, int cap_h)
+                                unsigned char* out_rgba, int out_stride, int* out_w, int* out_h, Level level)
 {
     std::lock_guard<std::mutex> lk(_mtx);
-    taoai_mark_step("sr.enter w=%d h=%d lvl=%d npu=%d gpu=%d", src_w, src_h, (int)level, (int)_npu, (int)_gpu);
-    return process_frame_unlocked(rgba, stride, src_w, src_h, out_rgba, out_stride, out_w, out_h, level, cap_w, cap_h);
+    return process_frame_unlocked(rgba, stride, src_w, src_h, out_rgba, out_stride, out_w, out_h, level);
 }
 
 bool TaoAiKernel::process_frame_unlocked(const unsigned char* rgba, int stride, int src_w, int src_h,
-                                         unsigned char* out_rgba, int out_stride, int* out_w, int* out_h, Level level,
-                                         int cap_w, int cap_h)
+                                         unsigned char* out_rgba, int out_stride, int* out_w, int* out_h, Level level)
 {
     if (!_inited || !rgba || !out_rgba || src_w < 1 || src_h < 1) return false;
 
-    // NPU(Hexagon) 路（2026-12-05 全接线批）：仅 Npu2x 档走 QNN——tile 256 输入 → 上下文真实倍率输出
-    // （span2x 上下文=2x：ow=src_w*2 / oh=src_h*2），行打包按 ow*4（与 Sd320 档 ncnn 路同模式，
-    // 与 C# GlTexImage2D(outW,outH) 顺序读一致）。总字节=源×16 < 4x 输出缓冲（srcW*srcH*64），无越界。
-    // NPU 不在班或上下文倍率≠2：Npu2x 落回 Sd320 行为（level 改写后继续走 ncnn），不空转不吞帧。
-    // Full/Sd320 恒走 ncnn 4x（管线 4x 口径）。
-    if (_npu && level == Level::Npu2x)
-    {
-        if (_qnn.out_ratio() == 2)
-        {
-            const int T = 256; // 上下文固定输入边长
-            int ow = src_w * 2, oh = src_h * 2;
-            std::vector<unsigned char> npu_out((size_t)ow * oh * 4);
-            std::vector<unsigned char> tile_in((size_t)T * T * 4, 255);
-            std::vector<unsigned char> tile_out((size_t)T * 2 * T * 2 * 4); // 2x 输出 tile
-            bool npu_ok = true;
-            for (int ty = 0; npu_ok && ty < src_h; ty += T)
-                for (int tx = 0; npu_ok && tx < src_w; tx += T)
-                {
-                    taoai_mark_step("qnn.sr.tile tx=%d ty=%d", tx, ty);
-                    int tw = tx + T <= src_w ? T : src_w - tx;
-                    int th = ty + T <= src_h ? T : src_h - ty;
-                    for (int y = 0; y < T; y++)
-                    {
-                        int sy = ty + y < src_h ? ty + y : src_h - 1;
-                        const unsigned char* srow = rgba + (size_t)sy * stride;
-                        for (int x = 0; x < T; x++)
-                        {
-                            int sx = tx + x < src_w ? tx + x : src_w - 1;
-                            memcpy(&tile_in[((size_t)y * T + x) * 4], srow + (size_t)sx * 4, 4);
-                        }
-                    }
-                    if (!_qnn.super_resolution(tile_in.data(), T, T, tile_out.data(), T * 2, T * 2))
-                    { npu_ok = false; break; }
-                    // 行打包：输出 tile 行宽=T*2 像素，按 ow*4 目标行距落位（边缘块只取有效区）
-                    for (int y = 0; y < th * 2; y++)
-                        memcpy(npu_out.data() + ((size_t)(ty * 2 + y) * ow + (size_t)tx * 2) * 4,
-                               tile_out.data() + (size_t)y * T * 2 * 4, (size_t)tw * 2 * 4);
-                }
-            if (npu_ok)
-            {
-                _sr_fail_count = 0;
-                // 输出封顶（老板 12-05 令「分辨率=最大+0.5K，源等比」；输入跟源不裁剪，封顶只在输出端成立）
-                int tw = ow, th = oh;
-                if (cap_w > 0 && cap_h > 0 && (ow > cap_w || oh > cap_h))
-                {
-                    double s = std::min((double)cap_w / ow, (double)cap_h / oh);
-                    tw = std::max(1, (int)lround(ow * s));
-                    th = std::max(1, (int)lround(oh * s));
-                }
-                *out_w = tw; *out_h = th;
-                if (tw == ow && th == oh)
-                {
-                    for (int y = 0; y < oh; y++)
-                        memcpy(out_rgba + (size_t)y * ow * 4, npu_out.data() + (size_t)y * ow * 4, (size_t)ow * 4);
-                }
-                else
-                {
-                    taoai_mark_step("sr.cap ow=%d oh=%d tw=%d th=%d", ow, oh, tw, th);
-                    downscale_rgba(npu_out.data(), ow, oh, out_rgba, tw, th);
-                }
-                return true;
-            }
-            // NPU 执行失败：留痕一次，本帧回落 ncnn（不摘 NPU，下一帧重试；连续失败由调速器管）
-            TAOAI_LOGE("NPU SR failed once, fallback to ncnn this frame (%s)", _qnn.last_error().c_str());
-        }
-        else
-        {
-            // 上下文倍率与 2x 档不符：Npu2x 落回 Sd320 行为（ncnn 缩样 4x），留痕一次
-            TAOAI_LOGI("NPU 上下文倍率 %dx 与 Npu2x 档不符，本档落回 Sd320（ncnn）", _qnn.out_ratio());
-            level = Level::Sd320;
-        }
-    }
-
     // RGBA → planar RGB（0-255 浮点）
-    taoai_mark_step("sr.planar w=%d h=%d", src_w, src_h);
     ncnn::Mat in(src_w, src_h, 3);
     for (int ch = 0; ch < 3; ch++)
         for (int y = 0; y < src_h; y++)
@@ -422,11 +249,14 @@ bool TaoAiKernel::process_frame_unlocked(const unsigned char* rgba, int stride, 
     // 2026-12-05 换装批定稿（老板拍板「切块推理」）：整帧直进退位——沙箱实测 720P 整帧爆内存（>3.5GB），
     // 与真机黑屏同根，物理性不可行；切块内存有界（tile=256），1080P 源不压源全分辨率。
     // 切块失败（显存不足等）留痕后返回 false，调用方直通引擎，播放永不被挡。
-    // 2026-12-05 老板令「源尺寸输入 不要裁剪输入」：Sd320 输入缩样撤销——全档位输入恒跟源真实分辨率，
-    // 降档不再以牺牲输入画质换速度（弱设备成本另寻手段，不动输入）。
+    // 2026-12-05 Sd320 落地（真机实锤降档空操作）：Sd320 档输入盒式缩样到 ≤320 宽再切块，
+    // Full 档跟源全尺寸——降档从此真降成本，调速器降档立即见效。
     ncnn::Net* net = _sr_fp32_net;
-    const ncnn::Mat& src = in; // 源是多少就以多少输入（老板令，全档位一致）
-    taoai_mark_step("sr.tile w=%d h=%d gpu=%d", src.w, src.h, (int)_gpu);
+    ncnn::Mat src;
+    if (level == Level::Sd320)
+        src = downscale_planar(in, 320);
+    else
+        src = in; // Full：源是多少就以多少输入（老板 2026-12-04 令）
     if (sr_once_norm2(*net, src, 256, &out) != 0)
     {
         _sr_fail_count++;
@@ -435,23 +265,13 @@ bool TaoAiKernel::process_frame_unlocked(const unsigned char* rgba, int stride, 
         return false;
     }
 
-    // 输出封顶（老板 12-05 令「分辨率=最大+0.5K，源等比」；输入跟源，封顶只在输出端成立）
-    if (cap_w > 0 && cap_h > 0 && (out.w > cap_w || out.h > cap_h))
-    {
-        double s = std::min((double)cap_w / out.w, (double)cap_h / out.h);
-        int tw = std::max(1, (int)lround(out.w * s));
-        taoai_mark_step("sr.cap ow=%d oh=%d tw=%d", out.w, out.h, tw);
-        out = downscale_planar(out, tw); // 等比盒式缩样（th 由函数按比例算出）
-    }
-
     *out_w = out.w; *out_h = out.h;
     _sr_fail_count = 0; // 真出帧清连续失败账（留痕口径：连续失败才升级告警）
-    taoai_mark_step("sr.pack.begin ow=%d oh=%d", out.w, out.h);
     // planar RGB → RGBA（0-255 → 0-255，钳位）。行进按输出宽打包（out.w*4）：
-    // 打包行是唯一与 C# GlTexImage2D(outW,outH) 顺序读一致的布局（输出封顶后 out.w<4×源宽同理）。
+    // Full 档 out.w*4 == out_stride（4× 源宽），与旧口径逐字节一致；Sd320 档输出小于源 4×，
+    // 打包行是唯一与 C# GlTexImage2D(outW,outH) 顺序读一致的布局。
     for (int y = 0; y < out.h; y++)
     {
-        if ((y & 127) == 0) taoai_mark_step("sr.pack.row y=%d oh=%d", y, out.h); // 行级步进（增强诊断令）
         unsigned char* row = out_rgba + (size_t)y * out.w * 4;
         for (int x = 0; x < out.w; x++)
         {
@@ -463,7 +283,6 @@ bool TaoAiKernel::process_frame_unlocked(const unsigned char* rgba, int stride, 
             row[(size_t)x * 4 + 3] = 255;
         }
     }
-    taoai_mark_step("sr.pack.done ow=%d oh=%d", out.w, out.h);
     return true;
 }
 
@@ -473,7 +292,6 @@ bool TaoAiKernel::interpolate(const unsigned char* rgba_a, int stride_a,
                               unsigned char* out_rgba, int out_stride)
 {
     std::lock_guard<std::mutex> lk(_mtx);
-    taoai_mark_step("fi.enter w=%d h=%d t=%.3f gpu=%d", w, h, t, (int)_gpu);
     if (!_inited || !rgba_a || !rgba_b || !out_rgba || w < 1 || h < 1) return false;
 
     // 2026-12-05 闪退修复批：按官方 ifrnet-ncnn-vulkan process_cpu 正源逐条对齐（此前三处错口径，
@@ -503,19 +321,15 @@ bool TaoAiKernel::interpolate(const unsigned char* rgba_a, int stride_a,
     to_planar_pad(rgba_b, stride_b, m1);
     ncnn::Mat mt(wp / 16, hp / 16, 1); // 官方口径：时间图=补边尺寸各 /16
     mt.fill(t);
-    taoai_mark_step("fi.extract wp=%d hp=%d", wp, hp);
 
     ncnn::Extractor ex = _fi_net->create_extractor();
     ex.input("in0", m0); ex.input("in1", m1); ex.input("in2", mt);
     ncnn::Mat out;
     if (ex.extract("out0", out) != 0) return false;
-    taoai_mark_step("fi.pack ow=%d oh=%d", out.w, out.h);
 
     // 裁边 + 反归一化（官方口径：(v+0.5)*255+0.5）
-    taoai_mark_step("fi.pack.begin ow=%d oh=%d", out.w, out.h);
     for (int y = 0; y < h; y++)
     {
-        if ((y & 127) == 0) taoai_mark_step("fi.pack.row y=%d oh=%d", y, h); // 行级步进（增强诊断令）
         unsigned char* row = out_rgba + (size_t)y * out_stride;
         for (int x = 0; x < w; x++)
         {
@@ -527,7 +341,6 @@ bool TaoAiKernel::interpolate(const unsigned char* rgba_a, int stride_a,
             row[(size_t)x * 4 + 3] = 255;
         }
     }
-    taoai_mark_step("fi.pack.done w=%d h=%d", w, h);
     return true;
 }
 
@@ -549,8 +362,6 @@ void TaoAiKernel::dispose()
 {
     std::lock_guard<std::mutex> lk(_mtx);
     dispose_nets();
-    _qnn.dispose(); // NPU 通路随内核释放（2026-12-05 老板令 NPU 必选项）
-    _npu = false;
     _inited = false;
 }
 

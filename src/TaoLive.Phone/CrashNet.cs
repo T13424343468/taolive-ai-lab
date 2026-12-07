@@ -28,32 +28,8 @@ public static class CrashNet
     public static void Install()
     {
         Record($"[启动] TaoLive {VersionTag()} 进程启动——此行起日志归属该包（vc99 令：日志自证版本，杜绝新旧包混淆）");
-        // 原生崩溃自捕获回传（2026-12-05 老板令「每一步都输出日志」）：内核信号处理器把崩溃步进+PC 回溯
-        // 写在 files/taoai_crash.txt（设计有、回传一直没接——本次补全）。启动时读出打进会话日志随老板日志带回，
-        // 读后即清（每次崩溃只报一次，不重复刷屏）。
-        _ = System.Threading.Tasks.Task.Run(() =>
-        {
-            try
-            {
-                var path = System.IO.Path.Combine(global::Android.App.Application.Context!.FilesDir!.AbsolutePath!, "taoai_crash.txt");
-                if (!System.IO.File.Exists(path)) return;
-                var text = System.IO.File.ReadAllText(path);
-                if (!string.IsNullOrWhiteSpace(text))
-                {
-                    RecordNow($"[AI内核崩溃自捕获·上次崩溃]\n{text}");
-                    // 崩溃即复制（老板 2026-12-05 令「崩的太快来不及复制」）：原生闪退托管代码来不及跑，
-                    // 上次崩溃内容在本次启动第一时间塞进剪贴板——反复闪退也能从任意输入框长按粘出。
-                    CopyLogToClipboard($"[AI内核崩溃自捕获·上次崩溃]\n{text}");
-                }
-                System.IO.File.Delete(path);
-            }
-            catch { /* 回传失败不挡启动 */ }
-        });
         AppDomain.CurrentDomain.UnhandledException += (_, e) =>
-        {
-            RecordNow($"未捕获异常（最后一步：{TaoAura.Video.AuraStepMark.LastStep}） {e.ExceptionObject}");
-            CopyLogToClipboard(null); // 崩溃即复制：日志尾部进剪贴板，崩后长按粘贴即得
-        };
+            RecordNow($"未捕获异常 {e.ExceptionObject}");
         var next = Java.Lang.Thread.DefaultUncaughtExceptionHandler;
         if (next is not UncaughtCrashPeer)
             Java.Lang.Thread.DefaultUncaughtExceptionHandler = new UncaughtCrashPeer(next);
@@ -92,40 +68,6 @@ public static class CrashNet
     {
         try { WriteAndRotate($"{DateTime.Now:yyyy-MM-dd HH:mm:ss}  {text}\n\n"); }
         catch { }
-    }
-
-    // 崩溃即复制（老板 2026-12-05 令「崩的太快来不及复制」）：崩溃路径把日志尾部同步塞进系统剪贴板，
-    // 崩完在任意输入框长按粘贴即得，不用抢时间开文件管理器。剪贴板在 Android 10+ 需前台焦点——
-    // 崩溃时应用正前台、启动回传时刚到前台，两个时机都成立。尽力而为：复制失败绝不挡崩溃处理。
-    public static void CopyLogToClipboard(string? extra)
-    {
-        try
-        {
-            var text = ReadLogTail();
-            if (!string.IsNullOrEmpty(extra)) text = string.IsNullOrEmpty(text) ? extra : text + "\n" + extra;
-            if (string.IsNullOrWhiteSpace(text)) return;
-            if (text.Length > 32 * 1024) text = text[^ (32 * 1024)..]; // 剪贴板封顶 32KB（日志尾部最有价值）
-            var cm = global::Android.App.Application.Context!.GetSystemService(global::Android.Content.Context.ClipboardService)
-                as global::Android.Content.ClipboardManager;
-            cm?.PrimaryClip = global::Android.Content.ClipData.NewPlainText("taolive", text);
-        }
-        catch { }
-    }
-
-    /// <summary>读崩溃日志尾部（≤16KB）：共享读打开（后台批量拍可能正持写句柄），读不到给空串不抛。</summary>
-    static string ReadLogTail()
-    {
-        try
-        {
-            var path = LogPath();
-            if (!File.Exists(path)) return string.Empty;
-            const int TailBytes = 16 * 1024;
-            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            fs.Seek(-Math.Min(TailBytes, fs.Length), SeekOrigin.End);
-            using var sr = new StreamReader(fs);
-            return sr.ReadToEnd();
-        }
-        catch { return string.Empty; }
     }
 
     /// <summary>入队（有界：满了丢新条，保队列稳定不膨胀）。
@@ -232,8 +174,7 @@ public class UncaughtCrashPeer : Java.Lang.Object, Java.Lang.Thread.IUncaughtExc
     public void UncaughtException(Java.Lang.Thread thread, Java.Lang.Throwable ex) // 契约按绑定非空签名；方法内仍安全处理
     {
         if (thread is null || ex is null) return; // 崩溃兜底路径参数缺失：只保证不转发，异常照常由系统处理
-        CrashNet.RecordNow($"未捕获异常（最后一步：{TaoAura.Video.AuraStepMark.LastStep}） 线程={thread.Name} {ex}"); // 进程即死：同步落盘，等不到批量拍
-        CrashNet.CopyLogToClipboard(null); // 崩溃即复制：日志尾部进剪贴板，崩后长按粘贴即得
+        CrashNet.RecordNow($"未捕获异常 线程={thread.Name} {ex}"); // 进程即死：同步落盘，等不到批量拍
         _next?.UncaughtException(thread, ex);
     }
 }

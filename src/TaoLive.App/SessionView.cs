@@ -292,6 +292,8 @@ public sealed class SessionView
     public bool StartupGateOpened => _session is L3Session p && p.StartupGateOpened;
     /// <summary>当前源冷却账（vc177 断粮快切口径）：近期内核报错=源已知断供。</summary>
     public bool CurrentSourceCooling => _session is L3Session p && p.CurrentSourceCooling;
+    /// <summary>最近内核错误是否内部渲染类（判死改真）：失败终态沿健康账红叉分诊读数。</summary>
+    public bool LastFaultInternal => _session is L3Session p && p.LastFaultInternal;
     /// <summary>底层播放内核（端壳诊断口：类型判别/扩展能力经此取用）。</summary>
     public IPlayerKernel? Kernel => _session is L3Session p ? p.Kernel : null;
 

@@ -9,7 +9,6 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/TaoAura.Video/TaoAura.Video.csproj" />
-    <ProjectReference Include="../../src/TaoAi.Core/TaoAi.Core.csproj" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />

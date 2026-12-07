@@ -77,6 +77,15 @@ public partial class MainActivity : Activity
     private string? _bitrateCapKey;                  // 当前已套上限的源键（换源即重查账，泵内对账）
     private readonly Dictionary<string, SmartBitrate> _smartBitrates = new(StringComparer.Ordinal); // 智能账按源留存（回台续账）
     private SmartBitrate? _smartBitrate;             // 当前源的智能账（手动档=null，手动优先）
+
+    // —— 将死先知（老板 2026-12-06 令「没断就先动」，与 Phone 同步）：水位斜率持续走负且按当前斜率
+    //    即将见底，先把下一条备线票焐热（走既有 WeakFill 同路：焐票+灌水，不切线不动画面）——
+    //    重连从「死了再救」变「无缝换轨」。斜率回正或水位回升即收账，一集只发一班车。 ——
+    private readonly long[] _slopeWater = new long[12]; // 斜率观测窗：12 拍 × 3 秒 ≈ 36 秒
+    private long _slopeWaterCount;                      // 已落账拍数（环形未满前顺序填）
+    private long _slopeHead;                            // 环形写指针
+    private long _slopePrewarmAtMs;                     // 上一班预热发车时刻（一集只发一班）
+    private bool _slopeEpisodeOpen;                     // 斜率预警episode在办（水位回正收账）
     private Java.Lang.Runnable _toastHide = default!;
     // 文案矩阵单点（方案书 v2.4 §25）：失败终态空态文案常量 + 长播无源退级提示账
     private const string EmptyStateText = "信号中断，正在自动重试\n按 OK 重试 · 菜单键选台";
@@ -101,6 +110,7 @@ public partial class MainActivity : Activity
     private QualityHealthStore _qualityBook = default!; // 实测账（vc85 两本账之二）：排序合成与微卡/盲区记账同源
     private TicketResolver _resolver = default!;
     private WatchTimeLedger _watchLedger = default!;         // 观看时长账本（刀三）：进程级实例，每壳接回
+    private SwitchAffinityLedger _affinityLedger = default!; // 换台亲和账本（优化5）：进程级实例，每壳接回
     private static Task _watchLedgerLoad = Task.CompletedTask; // 账本后台载入任务（五项之3）：开机链取常看 TOP1 前必等
     private long? _watchSinceMs;                             // 在看起算点（TickCount64）：Playing 起算，封账即记
     private string? _watchEpgKey;                            // 在看台 EpgKey（账本一格一台）
@@ -113,6 +123,7 @@ public partial class MainActivity : Activity
     private static IServiceProvider? _processServices;
     private static TicketResolver? _processResolver;
     private static WatchTimeLedger? _processWatchLedger; // 观看时长账本（刀三）：进程级一本账，跨 Recreate 存活
+    private static SwitchAffinityLedger? _processAffinityLedger; // 换台亲和账本（优化5）：进程级一本账，预取按观看习惯加权
     private static int _prefetchSeq;                        // 邻台预取代数：换台即换代（进程级：预取任务可能跨 Recreate 存活）
     private static Channel? _prefetchPending;               // 邻台预取待办台：换台即换代换台，Work 执行时读最新（快速连切只取最后一代）
     internal static MainActivity? Shell;                    // 进程级壳引用：内核/会话回调统一指向当前实例
@@ -157,6 +168,9 @@ public partial class MainActivity : Activity
         // 持久化设置（vc53 口径）：UI 缩放档 + 后台预热开关 + 进阶调优旋钮，启动装载
         //（缩放档须在 BuildRoot 前就位，全套令牌按档位重算）
         _prefs = GetSharedPreferences("taolive_prefs", FileCreationMode.Private)!;
+        // 精简版引擎装配（老板 2026-12-07 令「以最新常规版来做」，电视端同步手机）：音画质引擎接回播放链路，
+        // 纯杜比/HDR 映射，零 AI 零 NPU；装配任何异常只落日志回直出，不挡启动。
+        AuraWiring.Attach(this, _prefs!);
         UiScale.Factor = _prefs.GetFloat("ui_scale", 17f / 36f); // #77 档位重定：默认中档=17sp
         // #69 屏宽自适应令：以屏宽长边对 1920px 基准定标（老板 1080p 电视=1:1，中档 28/22/18 逐字一致）；
         // 更宽的屏整体放大、更窄的屏整体缩小，档位照常叠加——写死必有跨屏兼容问题（老板令）。
@@ -183,18 +197,15 @@ public partial class MainActivity : Activity
         // WiFi 辅路套接字显式绑 WiFi 网，两条物理通道一起拉流；进程级一份，守卫泵喂水位账
         _wifiAssist = new WifiAssist(() => _manager.Current?.CurrentSource,
             SharedSegmentLibrary.Shared);   // 进程级共享库：主画面取水、三备进水、WiFi 辅路进水同吃一本账
-        // 换台耗时埋点接线（竞品对标批⑤）：按键→出画毫秒数进 logcat，云测可量化对标
-        SessionManager.TuneLatencyReporter = msg => Android.Util.Log.Info("TaoLiveTune", msg);
+        // 日志瘦身令 2026-12-06：换台耗时埋点撤线（正常流水不落账）
         _subEnabled = _prefs.GetBoolean("sub_enabled", true); // 默认开令 2026-12-04 重申：与手机端一比一
         // 引擎装配（电视版 AI 落地批 2026-12-04，老板令「电视版Ai版落地，功能全面对齐手机端」）：
-        // TaoAura 引擎（含 AI 优化站）接电视版播放链路，一比一对齐手机端 vc27 口径（默认开+R1 后台装载）；
-        // 装配任何异常只落日志不挡启动，播放稳定性红线。
-        // 设备能力首装表先装（老板令「有这个表就统一用这个表」）：AI 判档/线程自适应统一读表
-        DeviceCaps.EnsureLoaded(this);
-        // 会话层台账出口先接再装配（2026-12-04 装载排查批，电视端同步手机）：AI 内核装载走后台线程，
+        // 会话层台账出口先接再装配（2026-12-04 装载排查批，电视端同步手机）：
         // 出口后接会丢装载失败原因——真机日志只有「内核未装载」没有失败原因行，就是这条竞态
         TaoLive.Session.SessionTrace.Sink = m => CrashNet.Record(m);
-        AuraWiring.Attach(this, _prefs!);
+        // 常规版回 vc26 口径（老板 2026-12-05 令「对比VC26」）：摘引擎装配——vc26 无引擎，解码器直出
+        // 真机实证正常；引擎渲染链真机对角裁切实锤，且 [Aura] 日志被老板指为 AI 残留。
+        // 内核 VideoSinkFactory 不注入=挂点工厂恒空=解码器直出，与 vc26 渲染路径同口径。
         // 启动错峰（老板令「拉源避开播放」）：开机先让预热/断点回看跑稳，90s 后再拉源；届时若在播照旧挂起
         if (_subEnabled)
             new Handler(Looper.MainLooper!).PostDelayed(
@@ -226,6 +237,9 @@ public partial class MainActivity : Activity
         // 开机链取常看 TOP1 前先 await 载入完成（_watchLedgerLoad）
         _watchLedger = _processWatchLedger ??= new WatchTimeLedger(FilesDir!.AbsolutePath);
         _watchLedgerLoad = _watchLedger.LoadAsync();
+        // 换台亲和账本（优化5）：进程级一本账跨 Recreate 存活，载入后台跑（预取不挡播放）
+        _affinityLedger = _processAffinityLedger ??= new SwitchAffinityLedger(FilesDir!.AbsolutePath);
+        _ = _affinityLedger.LoadAsync();
         var resolver = _resolver;
         // vc69 坏票不自焚：坏票轮换归 L3 取票闸（TicketGateAdapter→ReissueAsync），壳层静态委托退役
         // vc87 票据热轮换：内核级换票语义已收编缓存层 TicketManager（M3 删码，旧竞速/换票壳退场），
@@ -263,13 +277,22 @@ public partial class MainActivity : Activity
                 WireFramePulse(kernel); // 画面平稳埋点（方案书 v76/v20：帧回调 10Hz → 滑窗 P95 断言）
                 WireVeilReveal(kernel); // 换台遮罩真实出画撤除（真机反馈批#11 续修 2026-11-15）
                 WireVideoFault(kernel); // vc66 审查修正：内核错误信号→零帧账判过期（根因上屏）
-                // 挂点失活沿补挂当前有效面（2026-12-05 真机 0x300D 实锤，与手机版同口径）：
-                // 挂点建面拿到壳层旧句柄（视图面重建后作废）首拍必败，探针重挂沿用旧句柄=死循环；
-                // 失活即向壳层要当前视图面重挂（AttachSurfaceIfShown 幂等，恒拿现在活着的面）。
-                kernel.VideoSinkUnhealthy += (_, _) => _main.Post(() => { try { AttachSurfaceIfShown(); } catch { } });
                 WireVideoSize(kernel); // 视频真实宽高接线（老板 2026-12-02 令）：内核探得即重算画面比例
                 WireGateDot(kernel); // 开画闸三色圆点接线（老板 2026-12-02 定稿）：首帧绿/报错红
                 WireSegmentPulse(kernel); // 逐片爬升接线（老板 2026-12-02 令）：取片脉冲过智能闸升档
+                // 内核错误码镜像进诊断日志流（老板 2026-12-06 令「先全落常规版」）：
+                // 内核 OnPlayerError 错误码经静态出口镜像进 CrashNet 诊断流，真机日志可查内核侧归因
+                TaoLive.Kernel.Android.ExoPlayerKernel.DiagSink = msg => CrashNet.Record(msg);
+                // 正播让路接线（老板 2026-12-06 令「正播不判死」）：探活前查源 URL 是否属正播台，
+                // 命中让路重排队缓判——正播实测即真相，探活不抢判死
+                TaoLive.Services.ProbeScheduler.PlayingChannelUrlGuard = url =>
+                {
+                    var ch = _manager?.Current?.CurrentChannel;
+                    if (ch is null) return false;
+                    foreach (var s in ch.Sources)
+                        if (string.Equals(s.Url, url, StringComparison.Ordinal)) return true;
+                    return false;
+                };
                 return kernel;
             },
             FilesDir!.AbsolutePath));
@@ -300,6 +323,13 @@ public partial class MainActivity : Activity
                 {
                     return; // 非当前会话本内核，或已不在播：账归守卫原口径管，不掺和
                 }
+                // 判死改真·分诊（老板 2026-12-06 令，与 Phone 同步）：内部渲染类错误不判零帧账过期、不进健康线——
+                // 源没死有水，守卫按水位分诊兜底；真断联类错误照原口径递进
+                if (e.IsInternalRender)
+                {
+                    CrashNet.Record($"[只出声兜底] 内核内部渲染类错误：{e.Message}——不判零帧账，守卫水位分诊兜底");
+                    return;
+                }
                 CrashNet.Record($"[只出声兜底] 内核错误：{e.Message}——零帧账判过期，守卫下一拍递进");
                 _lastVideoFrameAtMs = System.Environment.TickCount64 - 60_000;
                 _smartBitrate?.OnFault(System.Environment.TickCount64); // 智能档事后兜底：报错降档记账（接线4，回台续账）
@@ -316,8 +346,7 @@ public partial class MainActivity : Activity
                 if (_manager.Current is not { } c || !ReferenceEquals(c.Kernel, kernel)) return;
                 _videoW = e.Width;
                 _videoH = e.Height;
-                // 源尺寸灌引擎（老板 2026-12-04 令「源是多少就以多少输入」）：AI 站输入跟源走
-                TaoAura.Video.AuraVideoEngine.Current.SetVideoSize(e.Width, e.Height);
+                // 摘引擎（2026-12-05 令）：常规版无引擎装配，源尺寸只进壳层比例账
                 ApplyVideoAspect(); // 真实比例到手即重算 cover
             });
         }
@@ -332,7 +361,7 @@ public partial class MainActivity : Activity
                 if (_manager.Current is not { } c || !ReferenceEquals(c.Kernel, kernel)) return;
                 if (_smartBitrate is not { } smart) return;
                 if (smart.OnSegmentLoaded(System.Environment.TickCount64))
-                    ApplyKernelBitrateCap(smart.CurrentCap, $"逐片爬升→{BitrateCapLadder.Names[smart.Index]}（智能闸放行）");
+                    ApplyKernelBitrateCap(smart.CurrentCap);
             });
         }
 
@@ -411,9 +440,9 @@ public partial class MainActivity : Activity
                     if (atUtc - t0 >= TimeSpan.FromSeconds(20) && !pulse.StallSuspicion)
                     {
                         startupReported = true;
-                        CrashNet.Record(startupStallSeen
-                            ? $"[起播流畅] 首帧到平稳 {(atUtc - t0).TotalSeconds:F1}s（起播窗含卡顿疑点）"
-                            : $"[起播流畅] 首帧到平稳 {(atUtc - t0).TotalSeconds:F1}s（无卡顿疑点）");
+                        // 日志瘦身令 2026-12-06：正常不落账，只记起播窗含卡顿疑点的
+                        if (startupStallSeen)
+                            CrashNet.Record($"[起播流畅] 首帧到平稳 {(atUtc - t0).TotalSeconds:F1}s（起播窗含卡顿疑点）");
                     }
                 }
                 else if (startupFirstTick is null)
@@ -438,10 +467,9 @@ public partial class MainActivity : Activity
                     c.NotifySmoothnessSuspect();
                     _smartBitrate?.OnJitter(System.Environment.TickCount64); // 智能档事前兆头：抖动提前降档（接线4）
                 }
-                // 台账行带台名（vc70）：此前[画面平稳]行不带台名，真机账对不上是哪台的账
-                CrashNet.Record(pulse.StallSuspicion
-                    ? $"[画面平稳] {c.CurrentChannel?.Name ?? c.CurrentChannel?.Id ?? "?"} 疑似卡顿：连续 3 窗帧间隔 P95 {ms}ms 超阈 {FramePulse.P95ThresholdMs}ms"
-                    : $"[画面平稳] {c.CurrentChannel?.Name ?? c.CurrentChannel?.Id ?? "?"} 帧间隔 P95 {ms}ms（阈 {FramePulse.P95ThresholdMs}ms）");
+                // 日志瘦身令 2026-12-06：正常帧间隔行不落账（每 10 秒一条刷屏），只记疑似卡顿
+                if (pulse.StallSuspicion)
+                    CrashNet.Record($"[画面平稳] {c.CurrentChannel?.Name ?? c.CurrentChannel?.Id ?? "?"} 疑似卡顿：连续 3 窗帧间隔 P95 {ms}ms 超阈 {FramePulse.P95ThresholdMs}ms");
                 });
             };
         }
@@ -458,8 +486,8 @@ public partial class MainActivity : Activity
             async host => { try { await System.Net.Dns.GetHostAddressesAsync(host); } catch { /* 预解析失败不挡预取 */ } });
 
         // #15：换台预取闭包是进程级一次性的，频道表读库灌快照（DbChannelCatalog 进程级无状态），
-        // 不引用实例 _channels——否则闭包把第一个壳连整个视图树钉死到进程结束（内存泄漏）
-        var channels = DbChannelCatalog.Snapshot;
+        // 不引用实例 _channels——否则闭包把第一个壳连整个视图树钉死到进程结束（内存泄漏）；
+        // 快照在 Work 执行时现读（库灌完成后即库账，预热/预取不再吃静态旧表）——与 Phone 同步（vc 漏同步修）
         // vc82 收编②：邻台预取自起 Task.Run 圈外飞退役，登记进统一调度器（常规档一次性活，跑完即退役）。
         // 15 秒起播稳定窗+换代校验留在 Work 内（外层不占车道，内层逐邻台自过车道）；再换台先重登记重置一次性旗标再触发
         var neighborPrefetchJob = new TaoLive.Scheduler.BackgroundScheduler.Job
@@ -476,14 +504,19 @@ public partial class MainActivity : Activity
                     int seq = System.Threading.Volatile.Read(ref _prefetchSeq);
                     await Task.Delay(TimeSpan.FromSeconds(15));
                     if (seq != System.Threading.Volatile.Read(ref _prefetchSeq)) return; // 已换台：旧代预取作废
-                    if (target is not null)
+                    if (target is null) return;
+                    // 避让闸（老板 2026-12-02 令③，与 Phone 同步）：预取过资源闸——播放期水位中线以上才可开始/继续
+                    await RunGatedAsync("neighbor-prefetch", async () =>
                     {
-                        await prefetcher.PrefetchNeighborsAsync(target, channels);
+                        var table = DbChannelCatalog.Snapshot; // Work 执行时现读库灌快照（不吃静态旧表）
+                        // 优化5：亲和账本快照喂预取——常一起看的台按转移频次先取票，邻台保底
+                        var affinity = _processAffinityLedger?.SnapshotFor(target.EpgKey);
+                        await prefetcher.PrefetchNeighborsAsync(target, table, affinity);
                         // 刀三（老板 2026-11-25 九件套定稿）：预取圈扩到「最近看过的台」——直接消费观看时长
                         // 账本快照（进程级一本账，读静态引用不钉壳）；邻台已覆盖者自动跳过
                         if (_processWatchLedger is { } ledger)
-                            await prefetcher.PrefetchRecentAsync(target, channels, ledger.Snapshot());
-                    }
+                            await prefetcher.PrefetchRecentAsync(target, table, ledger.Snapshot());
+                    }).ConfigureAwait(false);
                 }
                 catch { /* 预取失败不影响播放 */ }
             },
@@ -512,6 +545,7 @@ public partial class MainActivity : Activity
                     System.Threading.Interlocked.Increment(ref _prefetchSeq);
                     _scheduler?.Register(neighborPrefetchJob); // 重置一次性旗标（跑完即退役，再换台先重登记）
                     _scheduler?.TriggerNow("neighbor-prefetch");
+                    KickPrecheckSoon(); // 优化6：换台沿踢预检（10 秒稳定窗后上路，事件驱动不再干等周期）
                 }
             });
         // L3 就绪接线（vc8 主链切换）：组合根初始化完成后接会话事件流+装频道映射+冲账挂起换台
@@ -528,7 +562,7 @@ public partial class MainActivity : Activity
                 MainPlaybackManager.ChannelResolver = id =>
                 {
                     var name = MainPlaybackManager.ChannelIdMap.ResolveName(id);
-                    return name is null ? null : channels.FirstOrDefault(c => c.Name == name);
+                    return name is null ? null : DbChannelCatalog.Snapshot.FirstOrDefault(c => c.Name == name);
                 };
                 _manager.Ready(); // 挂起换台冲账（L3 未就绪期间的换台请求补执行）
             }
@@ -724,6 +758,8 @@ public partial class MainActivity : Activity
     private void WatchArm(Channel ch)
     {
         if (_watchEpgKey == ch.EpgKey && _watchSinceMs is not null) return; // 同台续账（重灌回 Playing 不重开）
+        // 换台亲和记账（优化5）：真实观看转移沿（在看台→新台）落账，预取按此加权
+        if (_watchEpgKey is { } from) { try { _affinityLedger.Record(from, ch.EpgKey); } catch { } }
         WatchSeal();
         _watchEpgKey = ch.EpgKey;
         _watchSinceMs = System.Environment.TickCount64;
@@ -767,6 +803,7 @@ public partial class MainActivity : Activity
         e.Session.WeakFillDetected -= _weakFillRelay;
         e.Session.WeakFillDetected += _weakFillRelay;
         if (e.Session != _manager.Current) return;
+        if (e.State == PlaybackState.Playing) _backupPrefill?.Dispose(); // 灌水版：当前源出画即停灌水（与 Phone 包7 同步）
         if (e.State == PlaybackState.Failed)
         {
             // 失败打点接真实事件：全线路不可达落运行日志
@@ -775,8 +812,10 @@ public partial class MainActivity : Activity
             // 此前 ReportSourceResult 生产零接线，播放正常的台健康账永远不涨（圆点全灰实锤之一）；
             // 时间戳=Unix 毫秒（真机日志镜修 2026-11-15：CheckedAtMs 契约为跨启动可比的 Unix 时基，
             // 误传单调钟会把账本时间戳写花，健康提示排序与落盘合并全错账）
-            if (e.Session.CurrentChannel is { } failCh)
-                _precheck.ReportSourceResult(failCh, false, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), playback: true);
+            // 正播不判死（老板 2026-12-06 令「先全落常规版」）：播放失败终态撤健康账红叉回写——
+            // 正播实测即真相，失败多为本机/瞬时问题，不冤标台；台死活归探活调度器统一落账
+            // （探活线对正播中的台已让路缓判，见 ProbeScheduler.PlayingChannelUrlGuard；
+            // 847 行成功回写保留：首帧真出画=强证据照旧点亮圆点）
             ReconcileCurrentIndex(); // 「正在看」对账（老板令 12-04）：失败沿以实播台回写索引，防高亮说谎
             // 断流终态静默续命·全场景化（老板令 2026-12-03 02:0x「静默重连把起播和切台也做了——所有会出现提示的场景都改静默重连」）：
             // 不再限「出过画+有水」——起播起不来、切台切不过去同样静默重试：不铺黑底不弹提示，
@@ -924,10 +963,13 @@ public partial class MainActivity : Activity
             // 方案⑨胶囊静默化：开机等网不再弹「等待网络」提示
             await _watchLedgerLoad; // 五项之3：常看 TOP1 读账前等后台载入完成（毫秒级，只等一次）
             // 五项之5：预热与等网同时上路（预热内部自带失败静默，结果只焐热缓存不挡进台）
+            // 优化7（冷启动秒开）：预热成功即网络已通（取票拉流实走 HTTP）——票落袋即进台，
+            // 不再等等网探针窗满；等网探针只兜底预热失败/断网场景（≤15 秒照常放行）
             var warmTask = WarmDefaultChannelAsync();
             var netTask = NetReadiness.WaitAsync(report: m => CrashNet.Record(m)); // ≤15 秒，超时照常放行
-            await Task.WhenAny(netTask, warmTask); // 谁先好谁先走：网就绪即进台，不等预热
-            await netTask; // 预热先收尾（断网）时继续等网窗满，就绪即过
+            var first = await Task.WhenAny(netTask, warmTask); // 谁先好谁先走
+            if (!(first == warmTask && warmTask.Result))
+                await netTask; // 预热未成（断网/慢网）：照旧等网窗，就绪即过
             _main.Post(() =>
             {
                 try
@@ -945,16 +987,17 @@ public partial class MainActivity : Activity
     }
 
     /// <summary>默认台焐热（老板令 2026-11-15「每次开机后台自动优先预热默认频道」）：
-    /// 五项之5 改后台并行——失败静默不挡进台，结果只焐热取票缓存；预热拉流进 Preheat 道。</summary>
-    private async Task WarmDefaultChannelAsync()
+    /// 五项之5 改后台并行——失败静默不挡进台，结果只焐热取票缓存；预热拉流进 Preheat 道。
+    /// 优化7：返回 true=票已落袋（网络已实证可通，冷启动据此提前进台）。</summary>
+    private async Task<bool> WarmDefaultChannelAsync()
     {
         try
         {
             var idx = DefaultChannelIndex();
-            await new ChannelWarmer(_resolver, ct => AcquireOutboundAsync(TaoLive.Services.OutboundScheduler.Lane.Preheat))
+            return await new ChannelWarmer(_resolver, ct => AcquireOutboundAsync(TaoLive.Services.OutboundScheduler.Lane.Preheat))
                 .WarmChannelAsync(_channels[idx]);
         }
-        catch (Exception ex) { CrashNet.Record($"[Boot] 预热未完成照常进默认台：{ex.Message}"); }
+        catch (Exception ex) { CrashNet.Record($"[Boot] 预热未完成照常进默认台：{ex.Message}"); return false; }
     }
 
     /// <summary>默认台来源（老板 2026-12-02 定稿：默认台=常看 TOP1）：观看账本总额第一的台优先；
@@ -980,11 +1023,14 @@ public partial class MainActivity : Activity
     protected override void OnResume()
     {
         base.OnResume(); // 日志瘦身令 2026-12-03：生命周期流水打点删除
+        TaoLive.Contracts.RunProfile.SetBackground(false);   // 前后台切档（老板 12-06 令）：回前台=前台档
+        StandbyWaterOptions.MaintainDefaultStandby = true;   // 电视恒有线/家庭WiFi：保水默认开
     }
 
     protected override void OnPause()
     {
         base.OnPause(); // 日志瘦身令 2026-12-03：生命周期流水打点删除
+        TaoLive.Contracts.RunProfile.SetBackground(true);   // 前后台切档（老板 12-06 令）：切后台=后台档
     }
 
     /// <summary>
@@ -1010,6 +1056,7 @@ public partial class MainActivity : Activity
         // 生命周期收尾（闪退镜黄⑦⑧⑨ 11-15）：停看门狗泵、清数字提交回调、停预检循环
         WatchSeal(); // 观看时长记账（刀三）：退壳封账
         _watchLedger.FlushNow(); // 立落（退出关键点口径）：有脏必落盘，防进程先死文件没写完
+        _affinityLedger.FlushNow(); // 亲和账同口径立落（优化5）
         _watchdogStopped = true;
         _main.RemoveCallbacks(_digitCommit!);
         _digitCommit?.Dispose();
@@ -1062,6 +1109,12 @@ public partial class MainActivity : Activity
             ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.MatchParent));
         _videoView.SurfaceTextureListener = new TextureHook(this);
         _videoView.LayoutChange += (_, _) => ApplyVideoAspect(); // 布局变化即重算比例（老板 2026-12-02 令接线）
+
+        // 内容认证钩子装配（共享水源级认证+换屏终检，老板 12-06 令）：在屏取帧=TextureView 当前画面
+        // 归一；源取帧=MediaMetadataRetriever 按源 URL 取帧归一（FrameProbeService 同范式）。
+        // 未装配=认证放行（旧口径），装配后认证是闸不是墙，取帧失败照样放行
+        ContentCertify.CaptureOnScreen = CaptureScreenFrame;
+        ContentCertify.CaptureSource = CaptureSourceFrame;
 
         // 1.5 起播亮牌（雷二·延迟亮）+ 换台遮罩（真机反馈批#2 修：底固定不透明，盖住 GPU 残留旧画面）：
         // 换台后 0.8 秒内没出首帧才亮字，亮了带台名，首帧落地才撤（vc53 LoadingPanel 同款水墨深底）
@@ -1522,9 +1575,10 @@ public partial class MainActivity : Activity
         });
     }
 
-    /// <summary>常驻循环预检（vc53 口径）：保态复测列表不闪烁；轮间歇 20 秒；单轮失败下一轮再来。
-    /// vc82 收编③：自跑 while 循环退役，登记进统一调度器（慢探档、20 秒一轮、轮次串行）——
-    /// 探活仍逐台自过全局单车道（ChannelPrecheck 内部口径不变），取消账（CTS）保留：停预检即在途轮收场。</summary>
+    /// <summary>事件驱动预检（优化6，老板令「换台后/弱网才跑+周期兜底」）：常驻 20 秒一轮退役——
+    /// 换台沿/弱线沿各踢一脚（KickPrecheckSoon，10 秒起播稳定窗后上路），周期兜底放宽到 5 分钟
+    /// 保健康点新鲜。探活仍逐台自过全局单车道（ChannelPrecheck 内部口径不变），健康点账本照旧；
+    /// 取消账（CTS）保留：停预检即在途轮收场。</summary>
     private void StartPrecheckLoop()
     {
         StopPrecheckLoop();
@@ -1533,7 +1587,7 @@ public partial class MainActivity : Activity
         _scheduler?.Register(new TaoLive.Scheduler.BackgroundScheduler.Job
         {
             Name = "precheck-round",
-            Interval = TimeSpan.FromSeconds(20),
+            Interval = TimeSpan.FromMinutes(5), // 优化6：周期兜底（事件驱动为主，周期只保鲜度）
             Tier = TaoLive.Scheduler.BackgroundScheduler.ScheduleTier.Scout,
             Work = async _ =>
             {
@@ -1542,6 +1596,20 @@ public partial class MainActivity : Activity
                 catch { /* 单轮失败下轮再来 */ }
             },
         });
+    }
+
+    /// <summary>预检事件踢脚（优化6）：换台沿/弱线沿调用，10 秒起播稳定窗后插队跑一轮；
+    /// 快速连切只取最后一代（换代作废旧踢脚），幂等不重入。</summary>
+    private int _precheckKickSeq; // 踢脚代数：换台/弱线即换代
+    private void KickPrecheckSoon()
+    {
+        int seq = System.Threading.Interlocked.Increment(ref _precheckKickSeq);
+        _main.PostDelayed(new Java.Lang.Runnable(() =>
+        {
+            if (seq != System.Threading.Volatile.Read(ref _precheckKickSeq)) return; // 已换代：旧踢脚作废
+            if (!_precheckEnabled) return;
+            _scheduler?.TriggerNow("precheck-round");
+        }), 10_000);
     }
 
     /// <summary>预检轮次序（老板批 2026-11-16 第③条：体检顺序重排）——默认台与收藏台排最前、其余原序垫后：
@@ -1844,6 +1912,54 @@ public partial class MainActivity : Activity
         return true;
     }
 
+    /// <summary>在屏取帧（内容认证钩子）：TextureView 当前画面归一 64 宽灰度账；取不到返回 null 放行。</summary>
+    private ContentCertify.GrayFrame? CaptureScreenFrame()
+    {
+        using var bmp = _videoView.Bitmap;   // GetBitmap 拷贝帧，用完即弃
+        return NormalizeCertifyFrame(bmp);
+    }
+
+    /// <summary>源取帧（内容认证钩子）：MediaMetadataRetriever 按源 URL 取帧归一（FrameProbeService 同范式）。</summary>
+    private static ContentCertify.GrayFrame? CaptureSourceFrame(string url)
+    {
+        var retriever = new Android.Media.MediaMetadataRetriever();
+        try
+        {
+            retriever.SetDataSource(url, new Dictionary<string, string>
+            {
+                ["User-Agent"] = WebTicketDesk.ClientUserAgent,
+            });
+            using var bmp = retriever.GetFrameAtTime(-1L);
+            return NormalizeCertifyFrame(bmp);
+        }
+        catch { return null; }
+        finally { retriever.Release(); }
+    }
+
+    /// <summary>归一帧（64 宽灰度账）：等比缩到 64 宽逐像素转灰度；空图/异常返回 null 放行。</summary>
+    private static ContentCertify.GrayFrame? NormalizeCertifyFrame(Android.Graphics.Bitmap? bmp)
+    {
+        if (bmp is null || bmp.Width <= 0 || bmp.Height <= 0) return null;
+        try
+        {
+            const int normW = 64;
+            var normH = Math.Max(1, (int)Math.Round((double)bmp.Height * normW / bmp.Width));
+            using var scaled = Android.Graphics.Bitmap.CreateScaledBitmap(bmp, normW, normH, true);
+            if (scaled is null) return null;
+            var pixels = new int[normW * normH];
+            scaled.GetPixels(pixels, 0, normW, 0, 0, normW, normH);
+            var gray = new int[pixels.Length];
+            for (var i = 0; i < pixels.Length; i++)
+            {
+                var p = pixels[i];
+                var r = (p >> 16) & 0xFF; var g = (p >> 8) & 0xFF; var b = p & 0xFF;
+                gray[i] = (r * 299 + g * 587 + b * 114) / 1000;
+            }
+            return new ContentCertify.GrayFrame(normW, normH, gray);
+        }
+        catch { return null; }
+    }
+
     private sealed class TextureHook(MainActivity owner) : Java.Lang.Object, TextureView.ISurfaceTextureListener
     {
         public void OnSurfaceTextureAvailable(SurfaceTexture surface, int width, int height)
@@ -1951,28 +2067,20 @@ public partial class MainActivity : Activity
     {
         try
         {
-            var stage = TaoAura.Video.AuraVideoEngine.Current.FrameStage;
+            // 摘引擎（2026-12-05 令）：常规版无引擎装配，读数恒走源数据口径（与手机同步）——
+            // 解码器实际输出+源帧率（内核不报帧率时用 2 秒滑窗实测账，真实不虚标）
             float? srcFps = (_processKernel as TaoLive.Kernel.Android.ExoPlayerKernel)?.SrcFrameRate;
             int w = _videoW, h = _videoH;
-            if (stage is { } st && st.EnhanceReady)
-            {
-                // 实际输出优先（风险二修法）：内核没回写实际值时回退源尺寸，不拿目标值冒充
-                if (st.LastOutW > 0) { w = st.LastOutW; h = st.LastOutH; }
-            }
             // 实测优先（12-04 真机实锤：CCTV1 源自报帧率 8，实播 25 稳——元数据假值不虚标，电视端同步手机）：
             // 2 秒滑窗有账用实测账；实测未成形（起播头几秒）才用解码器自报值过渡
             float fps = _measuredFps > 0 ? _measuredFps : (srcFps ?? 0f);
-            if (fps > 0 && stage is { } sb && sb.BlendReady) fps *= 2f; // 合成 30→60 倍增（管线口径）
             if (w <= 0 && fps <= 0) return "—";
             // 2026-12-05 老板令改口径：长边超 1080 用 K 制（长边÷1000 一位小数、整去 .0，1580→1.6K）；
             // 长边 ≤1080 仍按短边 P 制（888P/720P/1080P）（电视端同步手机）
             string res = w > 0 ? ResLabel(Math.Max(w, h), Math.Min(w, h)) : "";
             string fr = fps > 0 ? ((int)Math.Round(fps)).ToString(System.Globalization.CultureInfo.InvariantCulture) + "FPS" : "";
             string core = res.Length == 0 ? fr : (fr.Length == 0 ? res : $"{res}·{fr}");
-            if (core.Length == 0) return "—";
-            // 档位标记（六条拍板令，电视端同步手机）：站真在产出才带档位标记（装载但无产出不虚挂），文案由站侧给
-            string mark = stage is { } sm && (sm.EnhanceReady || sm.BlendReady) ? sm.TierText : "";
-            return mark.Length == 0 ? core : $"{core}·{mark}";
+            return core.Length == 0 ? "—" : core;
         }
         catch { return "—"; }
     }
@@ -2071,6 +2179,25 @@ public partial class MainActivity : Activity
     private const long WaterStableLineMs = 15_000;
     private const long WaterStableWindowMs = 15_000;
 
+    /// <summary>后台动作过资源闸（老板 2026-12-02 令③「所有后台行为无条件避让当前播放」，与 Phone 同步）：
+    /// 闸放行才上路——无播放放行，播放期仅水位中线（目标一半）以上放行；弱网一律让路。
+    /// 闸不放行即本轮弃做（预热/预取全幂等，错过等下轮/下次换台再补，不排队不等闸=不占车道）；
+    /// 组合根未就绪（无闸可过）按直跑兜底，不挡启动。</summary>
+    private static async Task RunGatedAsync(string purpose, Func<Task> work)
+    {
+        var gate = TaoLive.App.AppHost.Initialized
+            ? TaoLive.App.AppHost.Services.GetService<TaoLive.Contracts.IResourceGate>()
+            : null;
+        if (gate is null)
+        {
+            await work().ConfigureAwait(false);
+            return;
+        }
+        if (!gate.TryAcquire(purpose, out var lease)) return; // 播放优先：闸不放行即弃做
+        try { await work().ConfigureAwait(false); }
+        finally { lease.Dispose(); }
+    }
+
     private TaoLive.Contracts.IResourceGate? _playbackGate;
     /// <summary>新底层资源闸（组合根进程级只建一次；InitAsync 后台点火，未就绪按 null 让旧口径走）。</summary>
     private TaoLive.Contracts.IResourceGate? PlaybackGate
@@ -2156,27 +2283,31 @@ public partial class MainActivity : Activity
         (key, val) => _prefs.Edit()?.PutString(key, val)?.Apply());
 
     /// <summary>内核套码率上限：当前会话内核在播才套（热备攒流不掺）。</summary>
-    private void ApplyKernelBitrateCap(long? capBps, string why)
+    private void ApplyKernelBitrateCap(long? capBps)
     {
         if (_manager.Current is not { } cur) return;
         if (cur.Kernel is not TaoLive.Kernel.Android.ExoPlayerKernel player) return;
         player.ApplyMaxVideoBitrate(capBps);
-        var capText = capBps is long c ? $"{c / 1_000_000}M" : "智能";
-        CrashNet.Record($"[画质] 套码率上限 {capText}（{why}）");
+        // 日志瘦身令 2026-12-06：套上限属正常操作流水，不落账
     }
 
     private string? _rampKey; // 已起爬源键（老板 2026-12-02 令「逐片爬升」）：同源换档不重爬，换源才归零重爬
 
+    /// <summary>源实有码率台阶（画质九级台阶批）：内核轨道探账直读，空=未探得（单码率源/未就绪）。</summary>
+    private long[]? SourceSteps()
+        => _manager.Current?.Kernel is TaoLive.Kernel.Android.ExoPlayerKernel k ? k.SourceVideoBitrates : null;
+
     /// <summary>换源查账套上限（内核装载按当前源查账）：手动档与智能档同走逐片爬升（老板 2026-12-02 令
     /// 「手动/智能都算，第 1 片最低档」）——手动档封顶设定档、坏兆头只冻结爬升；智能档封顶顶档、兆头降档。
-    /// 智能账按源留存——回台续账（冷静期不白降），档位归零重爬。</summary>
+    /// 智能账按源留存——回台续账（冷静期不白降），档位归零重爬。
+    /// 画质九级台阶批：封顶索引走锚点映射（AnchorStepIndexOf），源台阶探得即传（自适应锚点就近落）。</summary>
     private void ApplyBitrateCapForSource(string sourceUrl)
     {
         if (sourceUrl.Length == 0) { _smartBitrate = null; _rampKey = null; return; }
         var manual = BitrateCaps.GetCap(sourceUrl);
         int ceilingIdx = manual is { } cap
-            ? Math.Clamp(Array.FindIndex(BitrateCapLadder.Caps, c => c == cap), 0, BitrateCapLadder.Caps.Length - 1)
-            : BitrateCapLadder.Caps.Length - 1;
+            ? BitrateCapLadder.AnchorStepIndexOf(cap)
+            : BitrateCapLadder.Steps.Length - 1;
         if (!_smartBitrates.TryGetValue(sourceUrl, out var smart))
         {
             smart = new SmartBitrate(0, System.Environment.TickCount64); // 起步最低档（老板令「第一次最低」）
@@ -2186,17 +2317,13 @@ public partial class MainActivity : Activity
         _smartBitrate = smart;
         if (sourceUrl != _rampKey)
         {
-            smart.ResetForSourceLoad(ceilingIdx, holdOnly: manual is not null);
+            smart.ResetForSourceLoad(ceilingIdx, holdOnly: manual is not null, SourceSteps());
             _rampKey = sourceUrl;
-            ApplyKernelBitrateCap(smart.CurrentCap, manual is { } m
-                ? $"手动档起爬→{BitrateCapLadder.Names[smart.Index]}（封顶{BitrateCapLadder.NameOf(m)}）"
-                : $"智能档起爬→{BitrateCapLadder.Names[smart.Index]}");
+            ApplyKernelBitrateCap(smart.CurrentCap);
             return;
         }
         smart.Retarget(ceilingIdx, holdOnly: manual is not null); // 同源换档：下调立即生效，上调保持当前继续爬
-        ApplyKernelBitrateCap(smart.CurrentCap, manual is { } m2
-            ? $"手动档换账→{BitrateCapLadder.Names[smart.Index]}（封顶{BitrateCapLadder.NameOf(m2)}）"
-            : $"智能档换账→{BitrateCapLadder.Names[smart.Index]}");
+        ApplyKernelBitrateCap(smart.CurrentCap);
     }
 
     /// <summary>画质泵（守卫泵 3 秒一拍内调）：换源对账 + 智能档信号喂账。
@@ -2214,14 +2341,57 @@ public partial class MainActivity : Activity
         if (_smartBitrate is null || cur is null || cur.State != PlaybackState.Playing) return;
         long now = System.Environment.TickCount64;
         var water = FaithfulAheadMs();
+        PumpWaterSlope(cur, water, now); // 将死先知：斜率预警先于兆头落账，见底前先把备线焐热
         if (_smartBitrate.OnWaterSample(water ?? long.MaxValue, now))
         {
-            ApplyKernelBitrateCap(_smartBitrate.CurrentCap, $"智能降档→{BitrateCapLadder.Names[_smartBitrate.Index]}（水位兆头）");
+            ApplyKernelBitrateCap(_smartBitrate.CurrentCap);
             return;
         }
         if (water is { } w && w >= 4_000 && _smartBitrate.TickStable(now))
-            ApplyKernelBitrateCap(_smartBitrate.CurrentCap, $"智能回升→{BitrateCapLadder.Names[_smartBitrate.Index]}（稳定满冷静期）");
+            ApplyKernelBitrateCap(_smartBitrate.CurrentCap);
     }
+
+    /// <summary>将死先知·水位斜率预警（老板 2026-12-06 令「没断就先动」）：守卫泵 3 秒一拍喂水位，
+    /// 观测窗 12 拍≈36 秒；窗内首尾斜率持续走负且按当前斜率 90 秒内见底、水位尚未进弱线（&gt;8 秒，
+    /// 不与起播攒流期 WeakFill 抢戏）——先把下一条备线票焐热（走既有 WeakFill 同路：焐票+灌水，
+    /// 不切线不动画面）。斜率回正或水位回升即收账；一集只发一班车（2 分钟冷却防连发）。</summary>
+    private void PumpWaterSlope(SessionView cur, long? water, long now)
+    {
+        if (water is not { } w)
+        {
+            _slopeWaterCount = 0; // 读数不可靠：清观测窗，不判斜率
+            _slopeEpisodeOpen = false;
+            return;
+        }
+        _slopeWater[_slopeHead] = w;
+        _slopeHead = (_slopeHead + 1) % _slopeWater.Length;
+        _slopeWaterCount = Math.Min(_slopeWaterCount + 1, _slopeWater.Length);
+        if (_slopeWaterCount < _slopeWater.Length) return; // 窗未满：斜率不可信，先攒观测
+
+        long oldest = _slopeWater[_slopeHead]; // 环形头=最老一拍
+        long spanMs = (_slopeWater.Length - 1) * 3_000;
+        long slope = (w - oldest) * 1000 / Math.Max(1, spanMs); // ms 水位 / s
+        bool falling = slope < 0;
+        long timeToEmptySec = falling ? w / -slope : long.MaxValue;
+        // 布防区间：还在掉（斜率负）+ 水位仍高于弱线（还高但在掉的段，弱线以下归 WeakFill/守卫管）+
+        // 按当前斜率 90 秒内见底（太远不动，太近救不及）。区间外一律收账。
+        if (!falling || w <= WaterSlopeArmMs || timeToEmptySec > WaterSlopeHorizonSec)
+        {
+            _slopeEpisodeOpen = false; // 斜率回正/水位已进弱线/尚远：收账，下次告急重新发车
+            return;
+        }
+        if (_slopeEpisodeOpen) return;      // 本集已发过车：等收账
+        if (now - _slopePrewarmAtMs < 120_000) return; // 冷却：防斜率锯齿连发
+        _slopeEpisodeOpen = true;
+        _slopePrewarmAtMs = now;
+        var ep = cur.CurrentEndpoint;
+        if (ep is { } endpoint) OnSessionWeakFill(cur, endpoint); // 同路焐票+灌水（不切线不动画面）
+    }
+
+    /// <summary>斜率预警布防线：水位低于此值已属弱线口径（WeakFill 管），斜率预警只管「还高但在掉」的段。</summary>
+    private const long WaterSlopeArmMs = 8_000;
+    /// <summary>斜率预警前瞻：按当前斜率 90 秒内见底才发车（太远不动，太近救不及）。</summary>
+    private const long WaterSlopeHorizonSec = 90;
 
     /// <summary>双通道竞速泵（守卫泵 3 秒一拍内调，老板 2026-12-03 拍板）：WiFi 辅路按水位档出手/退下
     /// （滞回口径对齐手机蜂窝辅助定稿条 3）；网线与 WiFi 只在线一条时辅助路惰性旁路，单通道不白拉。</summary>
@@ -2959,8 +3129,12 @@ public partial class MainActivity : Activity
     {
         if (index < 0 || index >= _channels.Count) return;
         var ch = _channels[index];
-        // 换台竞速：去抖窗口内即备热备（攒流到起播门槛线，停稳时热切接管不露黑）
-        _ = _manager.PrepareStandby(ch);
+        // 换台竞速：去抖窗口内即备热备（攒流到起播门槛线，停稳时热切接管不露黑）；
+        // 同病修（老板 2026-12-06 令，与 Phone 同步）：同台重复触发不重复发备热备——
+        // 上一拍已为该台发车，会话层幂等但白耗一次建会话配额；换代（目标台变了）才重新发车
+        var prevTarget = _debouncer.HasTarget ? _debouncer.Target : null;
+        if (!string.Equals(prevTarget, ch.Id, System.StringComparison.Ordinal))
+            _ = _manager.PrepareStandby(ch);
         _debouncer.Tap(System.Environment.TickCount64, ch.Id);
         ShowToast(ch.Name);
         _main.PostDelayed(() =>

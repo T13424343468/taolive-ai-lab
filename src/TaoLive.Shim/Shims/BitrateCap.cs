@@ -1,25 +1,42 @@
-// 画质档位（新写，2026-12-02 接线4 落码）：按源码率上限记账 + 智能档账本。
-// 老板 2026-12-02 令「按源设置」：档位 智能（默认）/流畅1M/标清2M/高清4M/超清8M/蓝光16M；
-// 点当前档反选回智能；智能档真智能——事前兆头提前降档、事后出错兜底降档、
-// 稳定逐档回升（降快升慢有冷静期）、识设备内存起步、手动优先。
+// 画质档位（新写，2026-12-02 接线4 落码；2026-12-06 九级台阶改版，老板定稿）：按源码率上限记账 + 智能档账本。
+// 老板 2026-12-06 定稿口径：五档名不加不变（流畅/标清/高清/超清/蓝光）；台阶九级 1/2/4/8/10/12/14/16/32；
+// 锚点均布=流畅1M/标清4M/高清10M/超清16M/蓝光32M；中间 2/8/12/14 是细步；
+// 智能爬升水好跳台阶（锚点间跳）、吃紧走细步、坏兆头先退细步再退档；按源自适应（锚点就近落），
+// 单码率源实说「本源一路」；手动档选档封顶到该档锚点，按源记账照旧。
 namespace TaoLive.Session;
 
-/// <summary>画质档位表：智能=无固定上限（交智能账自适应），手动档按档钳码率。</summary>
+/// <summary>画质档位表：智能=无固定上限（交智能账自适应），手动档按档钳码率（封顶到该档锚点）。</summary>
 public static class BitrateCapLadder
 {
-    public const long Fluent = 1_000_000;   // 流畅 1M
-    public const long Sd = 2_000_000;       // 标清 2M
-    public const long Hd = 4_000_000;       // 高清 4M
-    public const long Fhd = 8_000_000;      // 超清 8M
-    public const long Bluray = 16_000_000;  // 蓝光 16M
+    // —— 九级台阶（智能账内部爬升刻度） ——
+    public static readonly long[] Steps =
+        [1_000_000, 2_000_000, 4_000_000, 8_000_000, 10_000_000, 12_000_000, 14_000_000, 16_000_000, 32_000_000];
 
+    // —— 五档锚点（档名不加不变，老板定稿）：锚点均布 ——
+    public const long Fluent = 1_000_000;    // 流畅 1M
+    public const long Sd = 4_000_000;        // 标清 4M
+    public const long Hd = 10_000_000;       // 高清 10M
+    public const long Fhd = 16_000_000;      // 超清 16M
+    public const long Bluray = 32_000_000;   // 蓝光 32M
+
+    /// <summary>手动档锚点值（界面/记账口径，五档）。</summary>
     public static readonly long[] Caps = [Fluent, Sd, Hd, Fhd, Bluray];
-    public static readonly string[] Names = ["流畅 1M", "标清 2M", "高清 4M", "超清 8M", "蓝光 16M"];
+    /// <summary>各档锚点在九级台阶中的索引（手动档封顶落点）。</summary>
+    public static readonly int[] AnchorStepIndexes = [0, 2, 4, 7, 8];
+    public static readonly string[] Names = ["流畅 1M", "标清 4M", "高清 10M", "超清 16M", "蓝光 32M"];
     public const string SmartName = "智能（默认）";
+    /// <summary>单码率源实说（老板定稿）：源只探得一档码率时如实说，不装多档。</summary>
+    public const string SingleLaneName = "本源一路";
 
     /// <summary>手动档名（越界按智能兜底，不抛）。</summary>
     public static string NameOf(long? capBps)
         => capBps is { } cap && Array.FindIndex(Caps, c => c == cap) is { } i && i >= 0 ? Names[i] : SmartName;
+
+    /// <summary>手动档锚点→九级台阶封顶索引（越界按顶档兜底，不抛）。</summary>
+    public static int AnchorStepIndexOf(long? capBps)
+        => capBps is { } cap && Array.FindIndex(Caps, c => c == cap) is { } i && i >= 0
+            ? AnchorStepIndexes[i]
+            : Steps.Length - 1;
 }
 
 /// <summary>按源画质记账（源键持久化）：手动档落 bps，智能档不落值（删键=回智能）。
@@ -80,19 +97,27 @@ public sealed class SmartBitrate
     public const long FastDrainWindowMs = 3_000;
     public const long FastDrainDropRatioNum = 1; // 快跌=现存 < 峰值×1/3
     public const long FastDrainDropRatioDen = 3;
+    /// <summary>水位满格线（自适应步长，老板 2026-12-06 定稿「水好跳台阶」）：
+    /// 水位≥30 秒（稳判线 15 秒的两倍）=水源充沛，爬升从当前位跳到上一锚点（锚点间跳）；吃紧走细步，退得稳。</summary>
+    public const long WaterAbundantMs = 30_000;
 
-    private readonly long[] _caps = BitrateCapLadder.Caps;
+    private long[] _caps = BitrateCapLadder.Steps;
+    private long[]? _sourceSteps;   // 源实有台阶（源自适应，老板定稿）：内核探得的视频码率集合；null=未探得按全台阶走
     private int _index;
     private long _lastDropAtMs;
     private long _lastRaiseAtMs;
     private long _waterPeakMs;   // 快跌窗峰值水位
     private long _waterPeakAtMs;
+    private bool _waterAbundant; // 水位满格（自适应步长账）：最近一拍水位≥满格线，爬升跳台阶
 
-    /// <summary>爬升封顶档索引（老板令「对应档位停升」）：智能档=顶档；手动档=设定档索引。</summary>
+    /// <summary>爬升封顶台阶索引（手动档=该档锚点；智能档=顶档 32M 锚点）。</summary>
     public int CeilingIndex { get; private set; }
 
     /// <summary>手动档=true：坏兆头只冻结爬升不降档（手动优先，档位归老板定）。</summary>
     public bool HoldOnly { get; private set; }
+
+    /// <summary>单码率源读数（老板定稿「单码率源实说本源一路」）：源实有台阶≤1 且探得为真。</summary>
+    public bool SingleLane => _sourceSteps is { Length: <= 1 };
 
     public SmartBitrate(int startIndex, long nowMs)
     {
@@ -103,17 +128,18 @@ public sealed class SmartBitrate
         _waterPeakAtMs = nowMs;
     }
 
-    /// <summary>当前生效码率上限（智能账永远有上限，顶档=蓝光 16M）。</summary>
+    /// <summary>当前生效码率上限（智能账永远有上限，顶档=蓝光 32M 锚点）。</summary>
     public long CurrentCap => _caps[_index];
     public int Index => _index;
 
     /// <summary>换源起爬（老板令「第 1 片=最低档」）：档位归零重爬，封顶/手动口径随源设定；
-    /// 冷静期账保留——刚降过档的源回台不立刻放开爬升（降档不白降）。</summary>
-    public void ResetForSourceLoad(int ceilingIndex, bool holdOnly)
+    /// 源实有台阶随源更新（源自适应）；冷静期账保留——刚降过档的源回台不立刻放开爬升（降档不白降）。</summary>
+    public void ResetForSourceLoad(int ceilingIndex, bool holdOnly, long[]? sourceSteps = null)
     {
         _index = 0;
         CeilingIndex = Math.Clamp(ceilingIndex, 0, _caps.Length - 1);
         HoldOnly = holdOnly;
+        _sourceSteps = sourceSteps is { Length: > 0 } ? sourceSteps : null;
         _waterPeakMs = 0;
     }
 
@@ -125,13 +151,45 @@ public sealed class SmartBitrate
         if (_index > CeilingIndex) _index = CeilingIndex;
     }
 
-    /// <summary>逐片爬升闸（老板 2026-12-02 令「每一次爬升先过智能判断闸」）：每取完一片尝试升一档，
-    /// 判据与智能档同一套——近期无坏兆头（快跌/断水/抖动/报错，冷静期口径）才放行；封顶或冷静期未满保持当前。</summary>
+    /// <summary>锚点就近落（源自适应，老板定稿）：目标台阶码率按源实有台阶就近取——优先不超目标的
+    /// 最近实有台阶，没有再取超目标侧最近；源未探得按原值走。</summary>
+    private long SnapToSource(long targetBps)
+    {
+        if (_sourceSteps is not { Length: > 0 }) return targetBps;
+        long best = _sourceSteps[0];
+        long bestDiff = long.MaxValue;
+        foreach (var s in _sourceSteps)
+        {
+            long diff = s <= targetBps ? targetBps - s : s - targetBps + (1L << 62); // 不超目标优先（同距取低）
+            if (diff < bestDiff) { bestDiff = diff; best = s; }
+        }
+        return best;
+    }
+
+    /// <summary>逐片爬升闸（老板 2026-12-02 令「每一次爬升先过智能判断闸」；2026-12-06 九级台阶改版）：
+    /// 水好跳台阶——满格水位从当前锚点间跳到上一锚点（锚点就近落）；吃紧走细步——单步爬升；
+    /// 单码率源不爬（本源一路，爬了也不变画质）；封顶或冷静期未满保持当前。</summary>
     public bool OnSegmentLoaded(long nowMs)
     {
+        if (SingleLane) return false;                              // 本源一路：无台阶可爬
         if (_index >= CeilingIndex) return false;                  // 已到设定档位：停升
         if (nowMs - _lastDropAtMs < SettleToRaiseMs) return false; // 智能闸：近期有坏兆头，保持当前
-        _index++;
+        if (_waterAbundant)
+        {
+            // 水好跳台阶：从当前位跳到上一锚点（锚点间跳，老板定稿），锚点就近落
+            int target = CeilingIndex;
+            foreach (var anchor in BitrateCapLadder.AnchorStepIndexes)
+                if (anchor > _index) { target = Math.Min(anchor, CeilingIndex); break; }
+            long snapped = SnapToSource(_caps[target]);
+            int snappedIdx = Array.FindIndex(_caps, c => c == snapped);
+            int next = snappedIdx > _index ? snappedIdx : Math.Min(_index + 1, CeilingIndex);
+            if (next <= _index) return false;
+            _index = next;
+            _lastRaiseAtMs = nowMs;
+            return true;
+        }
+        // 吃紧走细步：单步爬升
+        _index = Math.Min(_index + 1, CeilingIndex);
         _lastRaiseAtMs = nowMs;
         return true;
     }
@@ -140,6 +198,7 @@ public sealed class SmartBitrate
     /// <returns>true=本拍判出降档且已降一档（手动档只冻结爬升，返回 false）。</returns>
     public bool OnWaterSample(long waterMs, long nowMs)
     {
+        _waterAbundant = waterMs >= WaterAbundantMs; // 自适应步长账：满格=爬升加倍，吃紧=回单步
         // 间歇断水：水位见底（<1 秒）即兆头，不等快跌窗
         if (waterMs < 1_000) return Drop(nowMs);
         // 快跌：3 秒窗内水位跌去 2/3
@@ -162,6 +221,7 @@ public sealed class SmartBitrate
     /// <returns>true=本拍回升一档。</returns>
     public bool TickStable(long nowMs)
     {
+        if (SingleLane) return false;                                       // 本源一路：无台阶可爬
         if (_index >= CeilingIndex) return false;                           // 已到设定档位
         if (nowMs - _lastDropAtMs < SettleToRaiseMs) return false;          // 降档后冷静期未满
         if (nowMs - _lastRaiseAtMs < RaiseIntervalMs) return false;         // 距上次回升未满间隔

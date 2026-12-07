@@ -37,6 +37,47 @@ public sealed class AuraVideoEngine
     /// 模拟器无 HDR 屏/高档 GPU，自动判档恒直出，单点轮靠宿主预置档指定档位逐项排除。</summary>
     public static AuraTier? TierOverride { get; set; }
 
+    /// <summary>画质档位（2026-12-08 老板定稿令：自然/标准/影院+源质，无自定义无开关，默认标准）。
+    /// 静态注入（仿 SetDisplayTarget 风格）：管线逐帧套用，Standard=映射产出原样直出，不调=零差异。</summary>
+    public static AuraQualityPreset QualityPreset { get; private set; } = AuraQualityPreset.Standard;
+
+    /// <summary>档位变更通知（2026-12-08 老板令「档位旋钮必须即时生效」）：管线订阅，
+    /// 切档下一帧立即换参数（源质=立即直出；加工档=立即重算），不等统计周期。</summary>
+    public static event Action<AuraQualityPreset>? PresetChanged;
+
+    /// <summary>宿主灌画质档位（设置页选档/启动回灌路径）：置位即广播，管线下一帧生效。</summary>
+    public static void SetQualityPreset(AuraQualityPreset preset)
+    {
+        QualityPreset = preset;
+        PresetChanged?.Invoke(preset);
+    }
+
+    /// <summary>源码率（Mbps，⑲按源码率自适应力度，2026-12-08 老板令 21 项）：宿主灌入薄转发口，
+    /// 逻辑本体在 AuraQualityPresets（纯逻辑文件，全测可达；引擎文件只在安卓目标编译）。</summary>
+    public static float SourceBitrateMbps => AuraQualityPresets.SourceBitrateMbps;
+
+    /// <summary>宿主灌源码率（Mbps，⑲）：转发纯逻辑口，非正值忽略。</summary>
+    public static void SetSourceBitrateMbps(float mbps) => AuraQualityPresets.SetSourceBitrateMbps(mbps);
+
+    /// <summary>源色彩传输特征（⑬真 HDR 通路，2026-12-08 老板令「拉到最高 设备上自适应」）：
+    /// MediaFormat.ColorTransfer 原值（6=PQ/ST2084、7=HLG、1=SDR sRGB、0=未知），内核解码回调灌入，
+    /// 管线逐帧消费判 HDR 输出面；直出态也记账（接线在 Enabled 判前）。</summary>
+    private static int _sourceColorTransfer;
+    public static int SourceColorTransfer => System.Threading.Volatile.Read(ref _sourceColorTransfer);
+    public static void SetSourceColorTransfer(int transfer) => System.Threading.Volatile.Write(ref _sourceColorTransfer, transfer);
+
+    /// <summary>源色彩空间标记（⑭色彩空间标记核对，2026-12-08 老板令 21 项）：MediaFormat.ColorStandard 原值
+    /// （1=BT709、6=BT2020），内核帧元数据回调灌入，管线核对与传输特征标记的配对一致性（一次性落账）。</summary>
+    private static int _sourceColorSpace;
+    public static int SourceColorSpace => System.Threading.Volatile.Read(ref _sourceColorSpace);
+    public static void SetSourceColorSpace(int colorSpace) => System.Threading.Volatile.Write(ref _sourceColorSpace, colorSpace);
+
+    /// <summary>播放缓冲存货（毫秒，⑱缓冲水位联动，2026-12-08 老板令 21 项）：内核缓冲快照灌入，
+    /// 管线消费判插帧让路；0=无读数（不判低水位，防误降）。</summary>
+    private static long _bufferLevelMs;
+    public static long BufferLevelMs => System.Threading.Volatile.Read(ref _bufferLevelMs);
+    public static void SetBufferLevelMs(long ms) => System.Threading.Volatile.Write(ref _bufferLevelMs, ms);
+
     /// <summary>当前档位（诊断页读数用）。</summary>
     public AuraTier Tier => _tier;
 
@@ -67,17 +108,22 @@ public sealed class AuraVideoEngine
         DisplayProbed = true;
     }
 
-    /// <summary>加工输出封顶（老板 2026-12-05 令「帧率等于设备最大帧率，分辨率等于最大分辨率加0.5K，源等比」）：
-    /// 封顶=屏幕分辨率各边加 0.5K（500px：1080x2376 屏→1580x2876 封顶盒）；
-    /// 输出保持源宽高比等比放大，钳在封顶盒内（SetStageSourceSize 源×4 超封顶时输入等比收到封顶/4，低清源仍全尺寸跟源）；
-    /// 帧率跟设备最大刷新率走，无人为上限（合成目标封顶=屏幕刷新率）。</summary>
+    /// <summary>加工输出封顶（老板 2026-12-08 03:5x 令「分辨率 8K 封顶」+「全部设备自适应」）：
+    /// 封顶盒=8K（7680x4320），输出保持源宽高比等比放大，钳在封顶盒内；
+    /// 帧率跟设备最大刷新率走（DisplayRefresh 自适应 pacing），无人为上限。</summary>
     public static int SrCapW { get; private set; }
     public static int SrCapH { get; private set; }
 
+    /// <summary>8K 封顶盒常量（老板 2026-12-08 令）：分辨率上限不随屏幕走，统一 7680x4320。</summary>
+    public const int Cap8KW = 7680;
+    public const int Cap8KH = 4320;
+
     private static void SetSrCap(int width, int height)
     {
-        SrCapW = Math.Max(2, width + 500);
-        SrCapH = Math.Max(2, height + 500);
+        // 8K 封顶（老板令）：不再用「屏+0.5K」口径，统一 8K 盒；width/height 参数保留兼容旧调用签名
+        _ = width; _ = height;
+        SrCapW = Cap8KW;
+        SrCapH = Cap8KH;
     }
 
     /// <summary>探测与判档（启动时一次，主线程；运行中不反复探测）。</summary>
@@ -88,8 +134,7 @@ public sealed class AuraVideoEngine
         ProbeDisplay(activity);
         // 加工站判档（分树 2026-12-05）：判档随站实现走（版本侧宿主装配时经站 Initialize 完成），
         // 共享底层不摸站内部——不装配版本此处零引用零分支。
-        AuraLog.Info($"[Aura] 判档={_tier}（HDR屏={_caps.HdrScreen} GPU高档={_caps.GpuHighTier} 硬解={_caps.DecodeCapable}）");
-        AuraLog.Info($"[Aura] 屏幕实读={DisplayW}x{DisplayH}@{DisplayRefresh:0.##}Hz（超分/插帧目标跟屏走，无人为上限）");
+        // 日志瘦身令 2026-12-06：判档/屏幕实读属启动正常进展，不落账（实读失败保底仍落账）
     }
 
     /// <summary>屏幕实读（兜底路径，老板 2026-12-04 令「首装账直接用，没必要每次去读」）：
@@ -131,6 +176,13 @@ public sealed class AuraVideoEngine
     /// <summary>视频挂点工厂（宿主接给内核 VideoSinkFactory）。关闭/直出档/创建失败 → null=直出。</summary>
     private AuraVideoPipeline? _currentPipeline; // 当前挂点（源尺寸账转发口）
 
+    /// <summary>首帧上屏账（12-05 音画同出令）：任一挂点首次成功上屏后置真，音频闸门据此放行；
+    /// 新挂点创建时重置（换台/重连=音画重新同出）。宿主经查询委托读（内核不依赖引擎，依赖倒置）。</summary>
+    public static bool FirstFrameOnScreen;
+
+    /// <summary>管线首次成功上屏回写（幂等，渲染线程串行调用）。</summary>
+    internal static void NoteFirstFrameOnScreen() => System.Threading.Volatile.Write(ref FirstFrameOnScreen, true);
+
     /// <summary>最近一次视频真实宽高（内核 VideoSizeChanged 账；管线创建时灌入，换源即更新）。</summary>
     public static int LastVideoW { get; private set; }
     public static int LastVideoH { get; private set; }
@@ -148,13 +200,6 @@ public sealed class AuraVideoEngine
 
     /// <summary>加工输入档封顶（丙令数据账）：null=不封顶（GPU 机）；CPU 回退机=(640,360)。宿主装载内核后按 is_gpu 置。</summary>
     public static (int W, int H)? StageInputCap { get; private set; }
-
-    /// <summary>首帧上屏账（12-05 音画同出令）：任一挂点首次成功上屏后置真，音频闸门据此放行；
-    /// 新挂点创建时重置（换台/重连=音画重新同出）。宿主经查询委托读（内核不依赖引擎，依赖倒置）。</summary>
-    public static bool FirstFrameOnScreen;
-
-    /// <summary>管线首次成功上屏回写（幂等，渲染线程串行调用）。</summary>
-    internal static void NoteFirstFrameOnScreen() => System.Threading.Volatile.Write(ref FirstFrameOnScreen, true);
 
     /// <summary>按封顶档等比压输入尺寸（丙令）：GPU 机不设限（源是多少就以多少输入）。</summary>
     private static (int, int) ApplyStageInputCap(int width, int height)
@@ -182,10 +227,10 @@ public sealed class AuraVideoEngine
         if (!HdrEnabled || !AuraTierPolicy.IsEnhancing(_tier)) return null;
         try
         {
-            var pipeline = new AuraVideoPipeline(target, _tier, FrameStage);
-            _currentPipeline = pipeline;
             // 首帧账重置（12-05 音画同出令）：新挂点=新会话，音频闸门重新等首帧上屏
             System.Threading.Volatile.Write(ref FirstFrameOnScreen, false);
+            var pipeline = new AuraVideoPipeline(target, _tier, FrameStage);
+            _currentPipeline = pipeline;
             if (LastVideoW > 0 && LastVideoH > 0)
             {
                 // 会话中途建挂点也带上源尺寸账；直灌同样过封顶档（丙令：CPU 回退机不绕道）
@@ -199,14 +244,6 @@ public sealed class AuraVideoEngine
             AuraLog.Info($"[Aura] 视频挂点创建失败降级直出：{ex.Message}");
             return null;
         }
-    }
-
-    /// <summary>输出面尺寸变化（转屏/进出小窗，宿主从画面视图尺寸回调转接）：灌给当前挂点，
-    /// 出画视口下一拍跟新——原视口只在挂点创建时定死，转屏后画面缩在输出面左下角（真机截图实锤）。</summary>
-    public void OnOutputSurfaceResized(int width, int height)
-    {
-        if (width < 1 || height < 1) return;
-        _currentPipeline?.OnOutSurfaceResized(width, height);
     }
 
     /// <summary>功耗看门狗（方案 07-1：超预算自动降级 局部→全局→旁路直出）。帧耗时超预算时调用。</summary>

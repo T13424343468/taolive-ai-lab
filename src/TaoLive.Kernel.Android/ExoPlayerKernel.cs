@@ -1,4 +1,4 @@
-using Android.Content;
+﻿using Android.Content;
 using Android.OS;
 using Android.Runtime;
 using Android.Views;
@@ -31,7 +31,7 @@ namespace TaoLive.Kernel.Android;
 /// 引擎挂点（AI 版基线纠偏批 2026-12-03，老板令「拿历史版本去做」）：宿主注入 VideoSinkFactory 时，
 /// 解码输出经引擎管线（AI 优化→音画质收尾→上屏）；工厂未注入/挂点失败/失活=直出，播放永不被引擎挡住。
 /// </summary>
-public sealed class ExoPlayerKernel : KernelBase, IPlayerKernel, IPlayerKernelExtensions, IPreloadCapableKernel, IPlaybackSpeedKernel, IPositionSeekKernel, IDecoderCapacity, IVideoSinkDiagnostics
+public sealed class ExoPlayerKernel : KernelBase, IPlayerKernel, IPlayerKernelExtensions, IPreloadCapableKernel, IPlaybackSpeedKernel, IPositionSeekKernel, IDecoderCapacity, IVideoSinkDiagnostics, IFingerprintCapableKernel, IPreloadDecodeControlKernel, ISourceLadderKernel
 {
     private readonly Context _context;
     private readonly Handler _main = new Handler(Looper.MainLooper!);
@@ -57,6 +57,14 @@ public sealed class ExoPlayerKernel : KernelBase, IPlayerKernel, IPlayerKernelEx
     private global::Android.Graphics.SurfaceTexture? _preTexture;
     private global::Android.Views.Surface? _preSurface;
     private TaskCompletionSource<bool>? _preReadyTcs;   // 预装载就绪账：首帧=true / 失败=false
+    private bool _preDecodeActive;   // 备路按需解码账（卡屏审查高危批）：预装实例是否在解（true=持续解码攒指纹）
+
+    // 源码率台阶探账（画质九级台阶批）：主实例轨道变化时收集视频轨实有码率（去重升序），
+    // 端壳按此自适应锚点；空=未探得（单码率源/未就绪）。跨线程读走 Volatile 快照。
+    private long[]? _sourceVideoBitrates;
+
+    /// <summary>源实有码率台阶（端壳画质自适应口径）：去重升序，空=未探得或单码率。</summary>
+    public long[]? SourceVideoBitrates => Volatile.Read(ref _sourceVideoBitrates);
 
     public ExoPlayerKernel(Context context)
     {
@@ -69,6 +77,25 @@ public sealed class ExoPlayerKernel : KernelBase, IPlayerKernel, IPlayerKernelEx
     /// 声明 0 路=源本身无音轨；声明≥1 路但选中 0 路=本机解码器不支持（Media3 静默跳过不报错，
     /// 表现即出画不出音）；选中 1 路=软件侧正常，问题在源/网络。</summary>
     public event Action<string>? AudioTrackDiag;
+
+    /// <summary>内核错误码镜像出口（老板 2026-12-06 令②）：内核错误进诊断日志流，
+    /// 端壳装配时接到运行台账（CrashNet），真机日志直接见死因。无订阅者零开销。</summary>
+    public static Action<string>? DiagSink;
+
+    /// <summary>源色彩传输特征出口（⑬真 HDR 通路，2026-12-08 老板令）：帧元数据回调把
+    /// MediaFormat.ColorTransfer 原值（6=PQ/ST2084、7=HLG）灌给引擎（SetSourceColorTransfer），
+    /// 管线据此判 HDR 输出面；直出态也记账（接线在 Enabled 判前）。无订阅者零开销。</summary>
+    public static Action<int>? SourceColorTransferSink;
+
+    /// <summary>源色彩空间标记出口（⑭色彩空间标记核对，2026-12-08 老板令 21 项）：帧元数据回调把
+    /// MediaFormat.ColorStandard 原值（1=BT709、6=BT2020）灌给引擎（SetSourceColorSpace），
+    /// 管线核对标记配对一致性。无订阅者零开销。</summary>
+    public static Action<int>? SourceColorSpaceSink;
+
+    /// <summary>缓冲存货出口（⑱缓冲水位联动，2026-12-08 老板令 21 项）：帧回调把缓冲快照毫秒
+    /// 灌给引擎（SetBufferLevelMs），管线据此判插帧让路。内核不依赖引擎（依赖倒置），经出口由壳层接线。
+    /// 无订阅者零开销。</summary>
+    public static Action<long>? BufferLevelSink;
 
     internal void RaiseAudioTrackDiag(string status)
     {
@@ -102,7 +129,7 @@ public sealed class ExoPlayerKernel : KernelBase, IPlayerKernel, IPlayerKernelEx
                 {
                     var surface = Java.Lang.Object.GetObject<global::Android.Views.Surface>(_surfaceHandle, JniHandleOwnership.DoNotTransfer);
                     // 引擎挂点（AI 版基线纠偏批）：工厂在班=解码输出经引擎管线；挂不上=直出，播放永不被引擎挡
-                    try { if (surface is not null && !AttachViaEngine(player, surface, _surfaceHandle)) player.SetVideoSurface(surface); }
+                    try { if (surface is not null && !AttachViaEngine(player, surface)) player.SetVideoSurface(surface); }
                     catch { if (surface is not null) player.SetVideoSurface(surface); }
                 }
                 _player = player;
@@ -126,7 +153,7 @@ public sealed class ExoPlayerKernel : KernelBase, IPlayerKernel, IPlayerKernelEx
 
     /// <summary>按当前配置建播放器实例（主实例/预装载第二实例共用一套口径）：
     /// 请求头通道+缓冲三档+内存软顶，与 LoadCoreAsync 原实现逐行同口径。</summary>
-    private IExoPlayer BuildConfiguredPlayer(IReadOnlyDictionary<string, string>? headers)
+    private IExoPlayer BuildConfiguredPlayer(IReadOnlyDictionary<string, string>? headers, bool isPreload = false)
     {
         // 步进式 setter（绑定空性标注下链式触发 CS8602，拆步落局部变量消除，同旧口径）
         var httpFactory = new DefaultHttpDataSource.Factory();
@@ -165,71 +192,50 @@ public sealed class ExoPlayerKernel : KernelBase, IPlayerKernel, IPlayerKernelEx
         var builder = new ExoPlayerBuilder(_context);
         // 解码器回退兜底（老板 2026-12-03 23:3x 令「出画不出音找软件自身问题」）：
         // 设备有多个可用解码器时允许回退，减少硬解不支持导致的静默无声
-        var renderers = new AuraRenderersFactory(_context);
+        var fp = new FingerprintAudioProcessor();   // 对帧对音（老板 12-06 终版口径）：音频链旁路指纹
+        var renderers = new FingerprintRenderersFactory(_context, fp);
         renderers.SetEnableDecoderFallback(true);
+        if (isPreload) _preFp = fp; else _mainFp = fp;
         builder.SetRenderersFactory(renderers);
         builder.SetLoadControl(loadBuilder.Build()!);
         builder.SetMediaSourceFactory(new DefaultMediaSourceFactory(httpFactory));
         return builder.Build()!;
     }
 
-    /// <summary>音频感知渲染器工厂（2026-12-05 音频接线班）：重写 BuildAudioSink 注入音频处理器链。
-    /// Media3 1.11.1 绑定实锤（反射核对 2026-12-05）：DefaultRenderersFactory 无 SetAudioProcessors
-    /// （断言清单 C1 原口径有误，已按实际绑定修正）——正确挂点=BuildAudioSink 虚方法 +
-    /// DefaultAudioSink.Builder.SetAudioProcessors(IAudioProcessor[])。工厂未注入=走基类原路（零差异）。</summary>
-    private sealed class AuraRenderersFactory : DefaultRenderersFactory
+    /// <summary>渲染器工厂（对帧对音）：覆写音频出口构造，挂指纹旁路处理器（透传+抽样，不改声音）。
+    /// 参数透传硬校验（卡屏审查低危覆盖，老板 2026-12-06 令）：浮点输出/变速参数显式落 builder
+    /// 不靠隐含默认；任一环节异常=放弃覆写走原生出口，绝不带病运行。</summary>
+    private sealed class FingerprintRenderersFactory : DefaultRenderersFactory
     {
-        public AuraRenderersFactory(Context context) : base(context) { }
+        private readonly FingerprintAudioProcessor _fp;
+        public FingerprintRenderersFactory(Context context, FingerprintAudioProcessor fp) : base(context) => _fp = fp;
 
         protected override IAudioSink? BuildAudioSink(Context? context, bool enableFloatOutput, bool enableAudioTrackPlaybackParams)
         {
-            global::AndroidX.Media3.Common.Audio.IAudioProcessor? processor = null;
             try
             {
-                processor = AudioProcessorFactory?.Invoke();
-            }
-            catch (System.Exception)
-            {
-                // 工厂异常=AI 降噪摘除，闸门照挂（音画同出令不因降噪故障失效）
-            }
-            // 音画同出闸门（老板 2026-12-05 15:0x 令「音画要同出，先出的就等着」）：
-            // 闸门恒在班——画面首帧上屏前音频出静音（时间线照走，画面就绪即同出），
-            // 上限 5 秒防画面通路故障时音频被无限扣住。AI 处理器在闸门后级（先闸后降噪）。
-            var chain = new System.Collections.Generic.List<global::AndroidX.Media3.Common.Audio.IAudioProcessor>
+                var sinkBuilder = new DefaultAudioSink.Builder(context!);
+                sinkBuilder.SetEnableFloatOutput(enableFloatOutput);
+#pragma warning disable CS0618   // 变速参数显式落 builder（令③口径）：绑定层仍暴露此方法，废弃告警按零警口径压掉
+                sinkBuilder.SetEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams);
+#pragma warning restore CS0618
+                // 音画同出闸门（老板 2026-12-05 15:0x 令「音画要同出，先出的就等着」）：闸门恒在班——
+                // 画面首帧上屏前音频出静音（时间线照走，画面就绪即同出）。直出态（引擎挂点不在班）
+                // 无人回写首帧上屏账，宿主查询恒假=音频被永久扣死；直出=画面本就不经引擎，音频必须放行。
+                var chain = new System.Collections.Generic.List<IAudioProcessor>
                 {
-                    // 闸门放行条件（2026-12-05 16:5x 真机实锤「能出画但不出音」）：直出态（引擎挂点不在班）
-                    // 无人回写首帧上屏账，宿主查询恒假=音频被永久扣死。直出=画面本就不经引擎，音频必须放行；
-                    // 挂点在班才等首帧上屏账（音画同出令只约束经引擎的画面）。
                     new AudioGateProcessor(() => !EngineSinkAttached || (AudioGateQuery?.Invoke() ?? true))
                 };
-            if (processor is not null) chain.Add(processor);
-            // 基类原路复刻（float 输出旗）+ 处理器链注入：AI 降噪在 sink 前级生效。
-            // Builder() 无参构造与 SetEnableAudioTrackPlaybackParams 均已废弃（绑定实锤 2026-12-05）：
-            // 按新口径带 Context 构造；播放参数旗废弃后由 sink 内部默认口径接管（基类同此路径）。
-            var sinkBuilder = new DefaultAudioSink.Builder(context!);
-            if (enableFloatOutput) sinkBuilder.SetEnableFloatOutput(true);
-            _ = sinkBuilder.SetAudioProcessors(chain.ToArray());
-            return sinkBuilder.Build()!;
+                chain.Add(_fp); // 指纹旁路在闸门后级（先闸后抽样）
+                sinkBuilder.SetAudioProcessors(chain.ToArray());
+                return sinkBuilder.Build();
+            }
+            catch
+            {
+                return base.BuildAudioSink(context, enableFloatOutput, enableAudioTrackPlaybackParams);
+            }
         }
     }
-
-    /// <summary>音频闸门放行查询（12-05 音画同出令）：宿主接线层注入——返回真=画面首帧已上屏，音频放行；
-    /// 空=无画面账（引擎关/直出），不扣音。闸门处理器随取。</summary>
-    public static Func<bool>? AudioGateQuery;
-
-    /// <summary>内核日志镜像口（2026-12-05 17:0x 埋点令）：端壳接线到会话日志流——内核原走 logcat，
-    /// 老板贴的日志流里看不见=埋点白埋。接线后内核关键沿（挂面/闸门）与 [Aura] 同流可串时间线。</summary>
-    public static Action<string>? TraceSink;
-
-    private static void Trace(string msg)
-    {
-        global::Android.Util.Log.Info("TaoLive", msg);
-        try { TraceSink?.Invoke(msg); } catch { }
-    }
-
-    /// <summary>引擎挂点在班镜像（2026-12-05 16:5x 埋点批）：挂上沿置真、摘除沿置假。
-    /// 音频闸门据此判直出态——直出无人回写首帧账，闸门必须放行（防「能出画但不出音」）。</summary>
-    private static bool EngineSinkAttached;
 
     /// <summary>音频闸门处理器（12-05 音画同出令）：画面首帧上屏前输出静音（等长 PCM 全零，
     /// 时间线照走不堵解码），上屏后原样直通。放行条件=AudioGateQuery 返回真（宿主接引擎首帧账），
@@ -242,8 +248,6 @@ public sealed class ExoPlayerKernel : KernelBase, IPlayerKernel, IPlayerKernelEx
     {
         private bool _opened;
         private readonly long _bornMs = System.Environment.TickCount64;
-        private int _queueCount;   // 放行后进账计数（音频账采样节拍）
-        private int _peakLogged;   // 音频账条数封顶（防刷屏）
 
         protected override AudioProcessorAudioFormat OnConfigure(AudioProcessorAudioFormat? inputAudioFormat)
             => inputAudioFormat ?? throw new ArgumentNullException(nameof(inputAudioFormat)); // 同规格进出（闸门不改格式）
@@ -256,7 +260,8 @@ public sealed class ExoPlayerKernel : KernelBase, IPlayerKernel, IPlayerKernelEx
             {
                 // 空轮询早退（12-07 崩溃根因修复）：EMPTY 哨兵进账只交回空出，不拷贝不写零——
                 // ReplaceOutputBuffer(0) 返回同一 EMPTY 哨兵，Put 自身即 IllegalArgumentException 自拷崩溃。
-                ReplaceOutputBuffer(0);
+                // Flip 强制 limit=position=0，任何状态下 remaining=0，空轮询必交空出。
+                ReplaceOutputBuffer(0)!.Flip();
                 return;
             }
             bool open = gateOpen(); // 直出放行 + 宿主首帧账（构造期注入，见类注）
@@ -265,23 +270,6 @@ public sealed class ExoPlayerKernel : KernelBase, IPlayerKernel, IPlayerKernelEx
                 _opened = true;
                 Trace($"[Kernel] 音频闸门开：等 {System.Environment.TickCount64 - _bornMs}ms（音画同出放行）");
             }
-
-            // 音频输入峰值账（2026-12-05 17:1x 令「音一直不出」定案用）：闸门开仍无声只有两假说——
-            // 源音频本身无声（峰值=0）或下游链吃声（峰值>0 却听不见）。每 100 次进账采一次峰值，
-            // 封顶 20 条；峰值=0 实锤源侧，>0 实锤我们链路，不再猜。
-            if (_opened && _peakLogged < 20 && ++_queueCount % 100 == 0)
-            {
-                short peak = 0;
-                var view = input.AsShortBuffer();
-                int n = System.Math.Min(view.Remaining(), 4800);
-                for (int i = 0; i < n; i++) { var v = System.Math.Abs((int)view.Get(i)); if (v > peak) peak = (short)v; }
-                if (peak > 0 || _peakLogged < 6) // 全零也记前 6 条（源无声实锤），有声记满 20 条
-                {
-                    _peakLogged++;
-                    Trace($"[Kernel] 音频账#{_peakLogged}：输入峰值={peak}（0=源无声，闸门后原样直通）");
-                }
-            }
-
             var outBuf = ReplaceOutputBuffer(shorts * 2)!;
             if (open)
             {
@@ -316,6 +304,54 @@ public sealed class ExoPlayerKernel : KernelBase, IPlayerKernel, IPlayerKernelEx
 
     // ============ 对帧切换预装载（老板 12-02 令「所有内部机制切换都按对帧口径」） ============
 
+    // —— 静音过渡（优化3，老板对帧对音终版口径）：换源/停机统一出口，音频无咔哒声 ——
+    private volatile bool _audioRestorePending;   // 新源哑着起播，等出声沿恢复音量
+
+    // —— 对帧对音指纹（老板 12-06 终版口径）：主/预装两实例各自的音指纹旁路 + 预装帧指纹管线 ——
+    private FingerprintAudioProcessor? _mainFp;   // 主实例音指纹（随主实例重建换新）
+    private FingerprintAudioProcessor? _preFp;    // 预装实例音指纹（激活时转正为主）
+    private FrameFingerprint? _preFrameFp;        // 预装帧指纹管线（激活/弃装即撤）
+
+    /// <summary>旧源退场前先哑（停机/换源共出口）：音量归零后音频断点无爆音。</summary>
+    private void MuteForHandoff()
+    {
+        try { if (_player is { } p) p.Volume = 0f; } catch { }
+    }
+
+    /// <summary>静音过渡收尾：新源出声（StateReady 沿或 800ms 超时兜底）恢复音量，幂等。
+    /// 恢复确认账（卡屏审查低危覆盖，老板 2026-12-06 令）：写后读回核验，没坐实就重试
+    /// （300ms 一拍，上限 3 次）——单发兜底失败=哑场，重试到坐实为止。</summary>
+    internal void RestoreAudioVolume()
+    {
+        if (!_audioRestorePending) return;
+        try
+        {
+            if (_player is not { } p)
+            {
+                _audioRestorePending = false;   // 实例已退：新实例默认满音量，账随清
+                _audioRestoreAttempts = 0;
+                return;
+            }
+            p.Volume = 1f;
+            if (p.Volume > 0.99f)
+            {
+                _audioRestorePending = false;   // 恢复坐实
+                _audioRestoreAttempts = 0;
+                return;
+            }
+        }
+        catch { /* 读回异常按未坐实走重试 */ }
+        if (++_audioRestoreAttempts >= 3)
+        {
+            _audioRestorePending = false;       // 重试封顶：交后续装载沿自然复位，不空转
+            _audioRestoreAttempts = 0;
+            return;
+        }
+        _main.PostDelayed(RestoreAudioVolume, 300);
+    }
+
+    private int _audioRestoreAttempts;   // 恢复重试账（卡屏审查低危覆盖）
+
     /// <summary>后台预装载：第二实例挂离屏解码面（SurfaceTexture）装载到首帧——解码器热、帧已到手，
     /// 不占真输出面、不向会话层报事件（Forwarder.IsPreload 改道）。返回 true=已取到画可激活。</summary>
     public Task<bool> PreloadAsync(string url, IReadOnlyDictionary<string, string>? headers, CancellationToken ct)
@@ -331,17 +367,37 @@ public sealed class ExoPlayerKernel : KernelBase, IPlayerKernel, IPlayerKernelEx
                 var forwarder = new Forwarder(this) { IsPreload = true };
                 _preForwarder = forwarder;
 
-                var player = BuildConfiguredPlayer(headers);
+                // 对帧对音（老板 12-06 终版口径）：预装面升级为帧指纹管线（GL 取帧算 pHash），
+                // 管线起不来=降级现状口径（裸 SurfaceTexture 只报首帧），预装照常
+                _preFrameFp = new FrameFingerprint();
+                _preFrameFp.Start();
+                var player = BuildConfiguredPlayer(headers, isPreload: true);
                 player.AddListener(forwarder);
-                // 离屏解码面：帧渲染进 SurfaceTexture 证明「已取到画」，真输出面仍归主实例
-                var texture = new global::Android.Graphics.SurfaceTexture(0);
-                var surface = new global::Android.Views.Surface(texture);
-                player.SetVideoSurface(surface);
+                if (_preFrameFp.Texture is { } fpTexture)
+                {
+                    // GL 管线就绪：帧渲染进指纹面（首帧/指纹同源）
+                    var fps = new global::Android.Views.Surface(fpTexture);
+                    player.SetVideoSurface(fps);
+                    _preSurface = fps;
+                }
+                else
+                {
+                    // 降级现状口径：离屏解码面（SurfaceTexture 0），帧渲染进 SurfaceTexture 证明「已取到画」
+                    var texture = new global::Android.Graphics.SurfaceTexture(0);
+                    var surface = new global::Android.Views.Surface(texture);
+                    player.SetVideoSurface(surface);
+                    _preTexture = texture;
+                    _preSurface = surface;
+                }
                 player.SetMediaItem(BuildMediaItem(url));
                 player.Prepare();
+                // 对帧对音前置（优化2，老板 12-06 终版口径）：预热期静音离屏解码——帧/音指纹随解码
+                // 持续积累，激活前硬比对才有料；只 Prepare 不 Play=指纹空窗，比对永远落兜底。
+                // 喂水地址是本地水服务直播清单（追直播头），静音跟播不会播到头
+                player.Volume = 0f;
+                player.Play();
                 _prePlayer = player;
-                _preTexture = texture;
-                _preSurface = surface;
+                _preDecodeActive = true;   // 备路按需解码：预热期默认在解（首帧沿即停手，见 OnPreloadFirstFrame）
             }
             catch (System.Exception)
             {
@@ -362,22 +418,37 @@ public sealed class ExoPlayerKernel : KernelBase, IPlayerKernel, IPlayerKernelEx
             {
                 var pre = _prePlayer;
                 if (pre is null) { tcs.TrySetResult(false); return; }
+                // 静音过渡（优化3，老板对帧对音终版口径）：旧源先哑再退、新源哑着起播，
+                // 新源出声沿（StateReady）或超时兜底恢复音量——换源音频无咔哒声。
+                try { if (_player is { } old) old.Volume = 0f; } catch { }
+                try { pre.Volume = 0f; _audioRestorePending = true; } catch { }
+                // 备路按需解码（卡屏审查高危批）：停解态激活先对准直播边再播——预热首帧后已停解，
+                // 直播窗口已前移，直接续播=从旧窗口头放旧画面；SeekToDefaultPosition 跳回直播头
+                if (!_preDecodeActive) { try { pre.SeekToDefaultPosition(); } catch { } }
                 // 旧实例先退场（摘面→释放，防旧实例错误沿进会话）；随后新实例接真面
                 ReleasePlayer();
                 if (_surfaceHandle != IntPtr.Zero)
                 {
                     var surface = Java.Lang.Object.GetObject<global::Android.Views.Surface>(_surfaceHandle, JniHandleOwnership.DoNotTransfer);
                     // 引擎挂点（AI 版基线纠偏批）：换屏接棒同走引擎判断，挂不上=直出
-                    try { if (surface is not null && !AttachViaEngine(pre, surface, _surfaceHandle)) pre.SetVideoSurface(surface); }
+                    try { if (surface is not null && !AttachViaEngine(pre, surface)) pre.SetVideoSurface(surface); }
                     catch { if (surface is not null) pre.SetVideoSurface(surface); }
                 }
                 pre.Play();
+                // 静音过渡兜底（优化3）：Ready 沿迟迟不来（源卡住）也限时恢复，不哑场
+                _main.PostDelayed(RestoreAudioVolume, 800);
                 _player = pre;
+                // 对帧对音（老板 12-06 终版口径）：预装指纹转正为主实例账，帧指纹管线随激活撤
+                _mainFp = _preFp;
+                _preFp = null;
+                try { _preFrameFp?.Release(); } catch { }
+                _preFrameFp = null;
                 _forwarder = _preForwarder;
                 if (_preForwarder is { } f) f.IsPreload = false;   // 转正：事件恢复进会话
                 _prePlayer = null;
                 _preForwarder = null;
                 _preReadyTcs = null;
+                _preDecodeActive = false;   // 转正：预装账随清（主实例接管解码）
                 DisposePreSurface();
                 SetState(KernelState.Playing);
                 tcs.TrySetResult(true);
@@ -396,6 +467,35 @@ public sealed class ExoPlayerKernel : KernelBase, IPlayerKernel, IPlayerKernelEx
         _main.Post(() => { try { ReleasePreload(); } catch { } });
         return Task.CompletedTask;
     }
+
+    // —— 对帧对音指纹能力（老板 12-06 终版口径）：会话层激活前比对用 ———
+
+    /// <summary>取主/预装两实例指纹窗口：音指纹各取最近 128 块，帧指纹取预装最近 64 帧。
+    /// 任一侧未就绪返回 false（会话层走兜底）。</summary>
+    public bool TryGetFingerprints(out long[] mainAudio, out long[] preAudio, out long[] preFrame, out double audioBlockMs)
+    {
+        mainAudio = Array.Empty<long>();
+        preAudio = Array.Empty<long>();
+        preFrame = Array.Empty<long>();
+        audioBlockMs = 5.3;
+        try
+        {
+            var main = _mainFp;
+            var pre = _preFp;
+            if (main is null || pre is null) return false;
+            if (!main.HasEnough(32) || !pre.HasEnough(32)) return false;
+            mainAudio = main.SnapshotRecent(128);
+            preAudio = pre.SnapshotRecent(128);
+            audioBlockMs = pre.BlockMs;
+            var frame = _preFrameFp;
+            preFrame = frame is { } f && f.HasEnough(8) ? f.SnapshotRecent(64) : Array.Empty<long>();
+            return true;
+        }
+        catch { return false; }
+    }
+
+    /// <summary>预装首帧是否疑似黑帧/静帧：帧指纹在班才作数（缺位返回 false=不作数，交音指纹硬比对）。</summary>
+    public bool IsPreloadFrameSuspicious => _preFrameFp is { } f && f.HasEnough(8) && f.LooksBlankOrFrozen();
 
     /// <summary>变速追帧口（静默重连极致化批，老板 2026-12-03 拍板 C）：Media3 PlaybackParameters
     /// 落地，音调固定 1.0（时间拉伸不改音高，直播追帧不尖声）。无实例返回 false，会话层记账降级。</summary>
@@ -416,8 +516,61 @@ public sealed class ExoPlayerKernel : KernelBase, IPlayerKernel, IPlayerKernelEx
         return tcs.Task;
     }
 
-    /// <summary>预装载首帧沿（Forwarder 改道入口）：帧已到手，就绪账置真。</summary>
-    internal void OnPreloadFirstFrame() => _preReadyTcs?.TrySetResult(true);
+    /// <summary>预装载首帧沿（Forwarder 改道入口）：帧已到手，就绪账置真；
+    /// 备路按需解码（卡屏审查高危批）：首帧即停手——解码器占住、首帧留着，
+    /// 进预警带前不空耗解码器（会话层进预警带再 Resume 攒指纹）。</summary>
+    internal void OnPreloadFirstFrame()
+    {
+        _preReadyTcs?.TrySetResult(true);
+        PausePreloadDecodeCore();
+    }
+
+    // —— 备路按需解码（卡屏审查高危批，老板 2026-12-06 令④）：预热备到首帧就停手 ————————
+    // 预热期只备到首帧（解码器热、首帧在手）；进预警带才开解攒指纹；真切时零等待激活；
+    // 水位回健康带停解；重新开解先对准直播边（SeekToDefaultPosition）再攒指纹。
+
+    /// <summary>停解核心（主线程）：预装实例在解才 Pause，幂等。</summary>
+    private void PausePreloadDecodeCore()
+    {
+        if (_prePlayer is { } p && _preDecodeActive)
+        {
+            try { p.Pause(); } catch { /* 停解失败保持现状，激活沿有对准兜底 */ }
+            _preDecodeActive = false;
+        }
+    }
+
+    /// <summary>开解预装实例（会话层进预警带调用）：对准直播边（SeekToDefaultPosition）后 Play，
+    /// 指纹环账先清后攒（旧窗口指纹已过期，不清会污染比对）。无在途预装载返回 false。</summary>
+    public Task<bool> ResumePreloadDecodeAsync(CancellationToken ct)
+    {
+        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _main.Post(() =>
+        {
+            try
+            {
+                if (_prePlayer is null) { tcs.TrySetResult(false); return; }   // 预装已弃：会话层走兜底
+                if (_preDecodeActive) { tcs.TrySetResult(true); return; }      // 已在解：幂等
+                try { _prePlayer.SeekToDefaultPosition(); } catch { /* 对准失败按现状位置攒 */ }
+                _preFp?.Clear();          // 指纹环账先清后攒：旧窗口指纹不污染比对
+                _preFrameFp?.Reset();
+                _prePlayer.Play();
+                _preDecodeActive = true;
+                tcs.TrySetResult(true);
+            }
+            catch { tcs.TrySetResult(false); }
+        });
+        return tcs.Task;
+    }
+
+    /// <summary>停解预装实例（会话层水位回健康带调用）：解码器占住、首帧留着，幂等。</summary>
+    public Task PausePreloadDecodeAsync(CancellationToken ct)
+    {
+        _main.Post(() => { try { PausePreloadDecodeCore(); } catch { } });
+        return Task.CompletedTask;
+    }
+
+    /// <summary>预装实例是否在解（会话层水位判定用）。</summary>
+    public bool IsPreloadDecodeActive => _preDecodeActive;
 
     // —— 对帧寻位（对帧精度批 2026-12-04，老板令「进来对准，秒内」）———————————————————
     // 换屏/重连/换线后按旧播放位置寻位：时间轴未就绪先挂账，就绪沿自动落位，落位失败不致命。
@@ -493,6 +646,10 @@ public sealed class ExoPlayerKernel : KernelBase, IPlayerKernel, IPlayerKernelEx
         _prePlayer = null;
         _preForwarder = null;
         _preReadyTcs = null;
+        _preDecodeActive = false;   // 弃装：按需解码账随清
+        _preFp = null;
+        try { _preFrameFp?.Release(); } catch { }
+        _preFrameFp = null;
         DisposePreSurface();
     }
 
@@ -510,7 +667,11 @@ public sealed class ExoPlayerKernel : KernelBase, IPlayerKernel, IPlayerKernelEx
 
     public override Task StopAsync(CancellationToken ct)
     {
-        _main.Post(() => { try { ReleasePlayer(); SetState(KernelState.Idle); } catch { } });
+        _main.Post(() =>
+        {
+            try { MuteForHandoff(); } catch { }   // 静音过渡（优化3）：停机先哑后放，防音频断点咔哒声
+            try { ReleasePlayer(); SetState(KernelState.Idle); } catch { }
+        });
         return Task.CompletedTask;
     }
 
@@ -650,7 +811,7 @@ public sealed class ExoPlayerKernel : KernelBase, IPlayerKernel, IPlayerKernelEx
                 {
                     var surface = Java.Lang.Object.GetObject<global::Android.Views.Surface>(surfaceHandle, JniHandleOwnership.DoNotTransfer);
                     // 引擎挂点（AI 版基线纠偏批）：引擎开=解码输出经引擎管线；关/挂不上=直出（现状口径）
-                    if (surface is not null && !AttachViaEngine(_player, surface, surfaceHandle))
+                    if (surface is not null && !AttachViaEngine(_player, surface))
                         _player.SetVideoSurface(surface);
                 }
             }
@@ -693,10 +854,23 @@ public sealed class ExoPlayerKernel : KernelBase, IPlayerKernel, IPlayerKernelEx
     /// <summary>视频挂点工厂（宿主注入；null=引擎关=直出，现状口径）。工厂返回 null 或抛异常=直出，播放永不被引擎挡住。</summary>
     public static Func<global::Android.Views.Surface, IEngineVideoSink?>? VideoSinkFactory { get; set; }
 
-    /// <summary>音频处理器工厂（2026-12-05 音频接线班，老板令「全部落完」）：宿主注入时解码音频经处理器链
-    /// （AI 降噪增强）；null=不注入=零开销直通（现状口径）。依赖倒置同 VideoSinkFactory：内核只认 Media3
-    /// IAudioProcessor 接口不认 AI 实现。工厂抛异常按直通口径（播放永不被挡）。</summary>
-    public static Func<global::AndroidX.Media3.Common.Audio.IAudioProcessor>? AudioProcessorFactory { get; set; }
+    /// <summary>音频闸门放行查询（12-05 音画同出令）：宿主接线层注入——返回真=画面首帧已上屏，音频放行；
+    /// 空=无画面账（引擎关/直出），不扣音。闸门处理器随取。</summary>
+    public static Func<bool>? AudioGateQuery;
+
+    /// <summary>内核日志镜像口（2026-12-05 17:0x 埋点令）：端壳接线到会话日志流——内核原走 logcat，
+    /// 老板贴的日志流里看不见=埋点白埋。接线后内核关键沿（挂面/闸门）与 [Aura] 同流可串时间线。</summary>
+    public static Action<string>? TraceSink;
+
+    private static void Trace(string msg)
+    {
+        global::Android.Util.Log.Info("TaoLive", msg);
+        try { TraceSink?.Invoke(msg); } catch { }
+    }
+
+    /// <summary>引擎挂点在班镜像（2026-12-05 16:5x 埋点批）：挂上沿置真、摘除沿置假。
+    /// 音频闸门据此判直出态——直出无人回写首帧账，闸门必须放行（防「能出画但不出音」）。</summary>
+    private static bool EngineSinkAttached;
 
     /// <summary>挂点心跳失明阈值（毫秒）：渲染线程活着每轮 ≤100ms 必刷心跳；超此值=线程挂起，摘引擎回直出（R1）。</summary>
     private const long EngineSinkStaleMs = 5000;
@@ -713,19 +887,9 @@ public sealed class ExoPlayerKernel : KernelBase, IPlayerKernel, IPlayerKernelEx
     private bool _engineProbeScheduled;      // 探针在班账（自终止轮询）
     private string? _lastDetachReason;       // 最近摘引擎原因（诊断读数，老板 2026-12-04 拍板口径）
     private bool _engineRetryScheduled;      // 直出态重试在班账（帧恢复沿重挂：兜底直出后周期重试回归）
-    // 进水断流重挂账（2026-12-05 真机黑屏+帧差恒 0 实锤）：断流=解码器输出面没跟住挂点，重挂=把解码器
-    // 重新指到新挂点进水面。连续 3 次断流重挂仍断（源真死/解码器级故障）即停手交源侧守卫递进，防拆建空转。
-    private int _starveRetireStreak;
-    private long _sinkAttachedAtMs;          // 当前挂点挂上时刻（健康满 30 秒清断流账）
-    // 同面判据改句柄比对（2026-12-05 16:07 真机日志实锤）：挂面沿每次 GetObject 都是新 JNI 包装，
-    // Surface 不重写 equals → 包装 Equals 恒 false → sameFace 恒不成立 → 每次挂面都拆旧建新；
-    // 旧挂点渲染线程正跑秒级 AI 推理时退场 Dispose 等不满（join 1s 超时），旧 EGL 出口面还占着
-    // 壳层面的生产者槽位，新挂点首拍 SwapBuffers 必败 0x300D=黑屏。改比句柄（壳层传入的原始标识），
-    // 同一面复用挂点不拆建，拆建只发生在真换面时。
-    private IntPtr _engineSinkTargetHandle;
 
     /// <summary>经引擎挂解码输出：成功=true（解码器配引擎中间面）；false=直出。任何异常只落台账不外抛。</summary>
-    private bool AttachViaEngine(IExoPlayer player, global::Android.Views.Surface target, IntPtr targetHandle)
+    private bool AttachViaEngine(IExoPlayer player, global::Android.Views.Surface target)
     {
         var factory = VideoSinkFactory;
         if (factory is null) return false;
@@ -733,18 +897,13 @@ public sealed class ExoPlayerKernel : KernelBase, IPlayerKernel, IPlayerKernelEx
         {
             if (_engineSink is { } existing)
             {
-                bool sameFace = _engineSinkTargetHandle != IntPtr.Zero && _engineSinkTargetHandle == targetHandle;
-                // 进水断流算不健在（2026-12-05 实锤）：收到过帧再断 10 秒=解码器没跟住本挂点，
-                // 复用只会继续读旧帧冻屏——退场按新面重建，解码器重新指到新挂点进水面。
-                bool alive = !existing.IsFailed && !existing.IsInputStarved
-                    && existing.HeartbeatAgeMs <= (existing.StageBusy ? EngineSinkStaleStageMs : EngineSinkStaleMs);
+                bool sameFace = _engineSinkTarget is not null && target.Equals(_engineSinkTarget);
+                bool alive = !existing.IsFailed && existing.HeartbeatAgeMs <= (existing.StageBusy ? EngineSinkStaleStageMs : EngineSinkStaleMs);
                 if (sameFace && alive)
                 {
-                    Trace($"[Kernel] 挂面复用（同面健在，心跳 {existing.HeartbeatAgeMs}ms）");
                     player.SetVideoSurface(existing.InputSurface);
                     return true;
                 }
-                Trace($"[Kernel] 挂面重建：{(existing.IsInputStarved ? "进水断流" : existing.IsFailed ? "挂点失活" : "换面")}，旧挂点退场重建");
                 RetireEngineSink("换面重建"); // 失活/换面：旧挂点退场，按新面重建
             }
             var created = factory(target);
@@ -752,8 +911,6 @@ public sealed class ExoPlayerKernel : KernelBase, IPlayerKernel, IPlayerKernelEx
             _engineSink = created;
             EngineSinkAttached = true; // 在班镜像置真（音频闸门直出放行判据）
             _engineSinkTarget = target;
-            _engineSinkTargetHandle = targetHandle; // 同面判据记账（句柄比对，见上注）
-            _sinkAttachedAtMs = System.Environment.TickCount64; // 健康计时起点（满 30 秒清断流账）
             player.SetVideoSurface(created.InputSurface);
             EnsureEngineProbe(); // 挂点在班即起探针（B15/R1：失活或心跳超时摘引擎回直出）
             return true;
@@ -774,7 +931,6 @@ public sealed class ExoPlayerKernel : KernelBase, IPlayerKernel, IPlayerKernelEx
         _engineSink = null;
         EngineSinkAttached = false; // 在班镜像置假（音频闸门直出放行判据）
         _engineSinkTarget = null;
-        _engineSinkTargetHandle = IntPtr.Zero; // 同面账随挂点退场清零（下次挂面按新面重建）
         var retire = new System.Threading.Thread(() => { try { sink.Dispose(); } catch { /* 退场竞态无害 */ } })
             { IsBackground = true, Name = "EngineSinkRetire" };
         retire.Start();
@@ -791,27 +947,14 @@ public sealed class ExoPlayerKernel : KernelBase, IPlayerKernel, IPlayerKernelEx
             if (_engineSink is null) return; // 直出态不续探
             try
             {
-                if (_engineSink is { } sink)
+                if (_engineSink is { } sink && (sink.IsFailed || sink.HeartbeatAgeMs > (sink.StageBusy ? EngineSinkStaleStageMs : EngineSinkStaleMs)))
                 {
-                    // 健康满 30 秒清断流账（换内核/换分辨率重挂是常态路径，不累积）
-                    if (!sink.IsFailed && !sink.IsInputStarved
-                        && System.Environment.TickCount64 - _sinkAttachedAtMs > 30_000)
-                        _starveRetireStreak = 0;
-
-                    bool stale = sink.HeartbeatAgeMs > (sink.StageBusy ? EngineSinkStaleStageMs : EngineSinkStaleMs);
-                    // 进水断流重挂上限 3 次（2026-12-05 实锤）：连续重挂仍断=源真死/解码器级故障，
-                    // 停手交源侧零帧守卫递进（重建/切线/换源），防挂点拆建空转。
-                    bool starved = sink.IsInputStarved && _starveRetireStreak < 3;
-                    if (sink.IsFailed || stale || starved)
-                    {
-                        if (starved) _starveRetireStreak++;
-                        RetireEngineSink(sink.IsFailed ? "渲染线程失活" : starved ? "进水断流（重挂自救）" : "心跳超时（挂起）");
-                        global::Android.Util.Log.Info("TaoLive", "[引擎挂点] 探针判失活，摘引擎回直出（B15/R1/进水断流）");
-                        RaiseVideoSinkUnhealthy("engine sink stale or failed");
-                        if (_surfaceHandle != IntPtr.Zero) _ = AttachSurfaceAsync(_surfaceHandle); // 重挂：探针再判，工厂不可用即直出
-                        EnsureEngineRetry(); // 兜底直出起周期重试（老板 2026-12-04 拍板：兜底不是终态，AI 缓过来自动回归）
-                        return;
-                    }
+                    RetireEngineSink(sink.IsFailed ? "渲染线程失活" : "心跳超时（挂起）");
+                    global::Android.Util.Log.Info("TaoLive", "[引擎挂点] 探针判失活，摘引擎回直出（B15/R1）");
+                    RaiseVideoSinkUnhealthy("engine sink stale or failed");
+                    if (_surfaceHandle != IntPtr.Zero) _ = AttachSurfaceAsync(_surfaceHandle); // 重挂：探针再判，工厂不可用即直出
+                    EnsureEngineRetry(); // 兜底直出起周期重试（老板 2026-12-04 拍板：兜底不是终态，AI 缓过来自动回归）
+                    return;
                 }
             }
             catch { /* 探针异常不致命，下轮再判 */ }
@@ -895,6 +1038,9 @@ public sealed class ExoPlayerKernel : KernelBase, IPlayerKernel, IPlayerKernelEx
     {
         System.Threading.Interlocked.Increment(ref _renderedFrames); // 全量出帧账先行（每帧都记，节流只限事件拍）
         if (frameRate is { } fr && fr > 0) _srcFrameRate = fr;
+        // ⑱缓冲水位联动（2026-12-08 老板令 21 项）：缓冲存货随帧灌引擎（有读数才灌，0=无读数不判低），
+        // 管线据此判插帧让路——网络吃紧时算力优先保播放流畅度
+        if (_hasReadingSnapshot) ExoPlayerKernel.BufferLevelSink?.Invoke(Volatile.Read(ref _bufferedMsSnapshot));
         if (_player is null) return;
         var now = DateTimeOffset.UtcNow;
         if (_lastTickRaised != default && now - _lastTickRaised < TimeSpan.FromMilliseconds(100)) return;
@@ -971,6 +1117,7 @@ public sealed class ExoPlayerKernel : KernelBase, IPlayerKernel, IPlayerKernelEx
                     break;
                 case BasePlayer.InterfaceConsts.StateReady:
                     _owner.SetState(KernelState.Playing);
+                    _owner.RestoreAudioVolume();   // 静音过渡出声沿（优化3）：新源就绪即恢复音量
                     _owner.RaiseBuffering(new BufferStats { BufferedDurationMs = Volatile.Read(ref _owner._bufferedMsSnapshot) }, false);
                     _owner.ApplyPendingSeek();   // 对帧寻位落位沿（对帧精度批）：时间轴就绪即按挂账寻位
                     break;
@@ -1004,6 +1151,31 @@ public sealed class ExoPlayerKernel : KernelBase, IPlayerKernel, IPlayerKernelEx
         public void OnTracksChanged(Tracks? tracks)
         {
             if (IsPreload || tracks is null) return;
+            // 源码率台阶探账（画质九级台阶批）：视频轨实有码率去重升序落账，端壳按此自适应锚点；
+            // 与音轨盘点互不干扰，各自 try 包裹
+            try
+            {
+                var groups = tracks.Groups;
+                if (groups is not null)
+                {
+                    long[]? found = null;
+                    for (int g = 0; g < groups.Size(); g++)
+                    {
+                        var group = (Tracks.Group)groups.Get(g)!;
+                        if (group.Type != C.TrackTypeVideo) continue;
+                        for (int t = 0; t < group.Length; t++)
+                        {
+                            var br = group.GetTrackFormat(t)?.Bitrate ?? 0;
+                            if (br <= 0) continue;
+                            if (found is null) found = new long[1] { br };
+                            else if (System.Array.IndexOf(found, br) < 0) { var grown = new long[found.Length + 1]; found.CopyTo(grown, 0); grown[found.Length] = br; found = grown; }
+                        }
+                    }
+                    if (found is not null) System.Array.Sort(found);
+                    Volatile.Write(ref _owner._sourceVideoBitrates, found);   // 空=未探得（单码率源/未就绪）
+                }
+            }
+            catch { /* 探账不致命 */ }
             try
             {
                 int declared = 0, selected = 0;
@@ -1037,12 +1209,24 @@ public sealed class ExoPlayerKernel : KernelBase, IPlayerKernel, IPlayerKernelEx
         public void OnPlayerError(PlaybackException? error)
         {
             var code = error?.ErrorCodeName ?? "UNKNOWN";
+            // 错误码镜像进诊断日志流（老板 2026-12-06 令②）：此前内核错误只进 logcat 不进诊断流，
+            // 真机日志只见 ConnectFailure 不见死因——补一行镜像，死因现形
+            ExoPlayerKernel.DiagSink?.Invoke($"[KernelError] {code} {error?.Message}");
             // 解码类错误归因：错误名含解码字样归为解码能力问题（HEVC 场景），不与网络故障混报
             bool decoderIssue = code.Contains("DECODING", StringComparison.OrdinalIgnoreCase)
                 || code.Contains("CODEC", StringComparison.OrdinalIgnoreCase);
+            // 判死改真·错误分家（老板 2026-12-06 令）：解码/渲染/音轨/DRM 类=本机内部渲染问题，
+            // 不与源/网络断联混报；IO/网络/超时/直播窗口落后=真断联。未知错误保守按真断联走（不漏救）。
+            // 音频链异常归内部渲染类（老板 2026-12-06 令①）：AUDIO 系错误（音轨/音频解码/音频汇点等）
+            // 全归内部渲染，不进断联链——音频的病不拆挂点不换线，重连随之自停
+            bool internalRender = decoderIssue
+                || code.Contains("AUDIO", StringComparison.OrdinalIgnoreCase)
+                || code.Contains("VIDEO_FRAME_PROCESSOR", StringComparison.OrdinalIgnoreCase)
+                || code.Contains("RENDERER", StringComparison.OrdinalIgnoreCase)
+                || code.Contains("DRM", StringComparison.OrdinalIgnoreCase);
             if (IsPreload) { _owner.OnPreloadFailed(); return; }   // 预装载失败只记账，不进会话自救
             _owner.SetState(KernelState.Error);
-            _owner.RaiseError(Contracts.ErrorCode.Internal, $"ExoPlayer error: {code}", decoderIssue);
+            _owner.RaiseError(Contracts.ErrorCode.Internal, $"ExoPlayer error: {code}", decoderIssue, internalRender);
         }
     }
 
@@ -1054,7 +1238,17 @@ public sealed class ExoPlayerKernel : KernelBase, IPlayerKernel, IPlayerKernelEx
 
         public void OnVideoFrameAboutToBeRendered(long presentationTimeUs, long eventTimeMs,
             AndroidX.Media3.Common.Format? format, global::Android.Media.MediaFormat? mediaFormat)
-            => _owner.HandleFrameAboutToBeRendered(format?.FrameRate is { } fr && fr > 0 ? fr : null);
+        {
+            // ⑬真 HDR 通路（2026-12-08 老板令）：源色彩传输特征随帧元数据灌引擎（6=PQ/7=HLG，>0 才转发），
+            // 管线据此判 BT2020_PQ 输出面与 PQ 解码；直出态也记账
+            int transfer = format?.ColorInfo?.ColorTransfer ?? 0;
+            if (transfer > 0) ExoPlayerKernel.SourceColorTransferSink?.Invoke(transfer);
+            // ⑭色彩空间标记核对（2026-12-08 老板令 21 项）：色彩空间标记随帧元数据灌引擎（>0 才转发），
+            // 管线核对与传输特征的配对一致性
+            int colorSpace = format?.ColorInfo?.ColorSpace ?? 0;
+            if (colorSpace > 0) ExoPlayerKernel.SourceColorSpaceSink?.Invoke(colorSpace);
+            _owner.HandleFrameAboutToBeRendered(format?.FrameRate is { } fr && fr > 0 ? fr : null);
+        }
     }
 
     /// <summary>取片监听桥（老板 2026-12-02 令「逐片爬升」）：媒体块（DATA_TYPE_MEDIA）装载完成即上报，
@@ -1068,6 +1262,22 @@ public sealed class ExoPlayerKernel : KernelBase, IPlayerKernel, IPlayerKernelEx
         {
             if (mediaLoadData is null || mediaLoadData.DataType != C.DataTypeMedia) return;
             _owner.RaiseSegmentLoaded();
+        }
+
+        /// <summary>⑯解码器诊断（2026-12-08 老板令）：解码器初始化回调落诊断日志——解码器名+软硬解判定
+        /// （OMX.google 前缀或 c2.android 开头=软解）+初始化耗时，真机日志据此读出实际解码器。</summary>
+        public void OnVideoDecoderInitialized(AnalyticsListenerEventTime? eventTime, string? decoderName,
+            long initialisationDurationMs, long initializationDurationMs)
+        {
+            try
+            {
+                string name = decoderName ?? "未知";
+                bool software = name.StartsWith("OMX.google", StringComparison.Ordinal)
+                    || name.StartsWith("c2.android", StringComparison.Ordinal);
+                ExoPlayerKernel.DiagSink?.Invoke(
+                    $"[DecoderInit] {name}（{(software ? "软解" : "硬解")}，初始化 {initializationDurationMs}ms）");
+            }
+            catch { /* 打点不致命 */ }
         }
     }
 }

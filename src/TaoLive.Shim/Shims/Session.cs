@@ -561,8 +561,46 @@ public class ChannelPrefetcher
     private readonly Func<string, Task>? _prewarmDns;
     public ChannelPrefetcher(Func<Channel, Task<ResolvedStream?>> resolveTicket, Func<string, Task>? prewarmDns = null)
     { _resolveTicket = resolveTicket; _prewarmDns = prewarmDns; }
-    public Task PrefetchNeighborsAsync(Channel current, IReadOnlyList<Channel> orderedChannels) => Task.CompletedTask;
-    public Task PrefetchChannelAsync(Channel channel) => Task.CompletedTask;
+
+    /// <summary>邻台预取（优化5，老板令「预取按亲和性加权」）：候选=亲和账本目标（按换台转移频次
+    /// 降序，观看习惯加权）+ 邻台（idx±1）保底；逐台取票落 ChannelWarmer 5 分钟缓存，已覆盖去重。</summary>
+    public async Task PrefetchNeighborsAsync(Channel current, IReadOnlyList<Channel> orderedChannels,
+        IEnumerable<(string ToEpgKey, int Count)>? affinity = null)
+    {
+        if (current is null || orderedChannels is null || orderedChannels.Count == 0) return;
+        var candidates = new List<Channel>();
+        if (affinity is not null)
+            foreach (var (epgKey, _) in affinity)   // 账本已按频次降序：常一起看的台先取票
+            {
+                var ch = orderedChannels.FirstOrDefault(c => string.Equals(c.EpgKey, epgKey, StringComparison.Ordinal));
+                if (ch is not null && !ReferenceEquals(ch, current)) candidates.Add(ch);
+            }
+        int idx = IndexOf(orderedChannels, current);
+        if (idx + 1 < orderedChannels.Count) candidates.Add(orderedChannels[idx + 1]);
+        if (idx - 1 >= 0) candidates.Add(orderedChannels[idx - 1]);
+        var seen = new HashSet<string>(StringComparer.Ordinal) { current.EpgKey };
+        foreach (var ch in candidates)
+        {
+            if (!seen.Add(ch.EpgKey)) continue;   // 亲和/邻台重复只取一次
+            await PrefetchChannelAsync(ch).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>单台预取：DNS 预解析（失败不挡）+ 取票落缓存（真活，vc8 收口误存根已复通）。</summary>
+    public async Task PrefetchChannelAsync(Channel channel)
+    {
+        try
+        {
+            if (_prewarmDns is { } dns)
+            {
+                var url = channel.SourceEndpoints.FirstOrDefault()?.Url;
+                if (!string.IsNullOrEmpty(url) && TryHost(url, out var host))
+                    await dns(host).ConfigureAwait(false);
+            }
+            await _resolveTicket(channel).ConfigureAwait(false);
+        }
+        catch { /* 预取失败不影响播放 */ }
+    }
 
     /// <summary>最近看过台预取（刀三，老板 2026-11-25 九件套定稿）：消费观看时长账本快照，
     /// 跳过当前台/邻台/已取台；账本无记录/全被覆盖=空转不发包。</summary>

@@ -1,4 +1,4 @@
-// Web 端点取票供给侧（新写 2026-12-01，老板加速令）：新线适配版此前 Web 取票口直接返回 null，
+﻿// Web 端点取票供给侧（新写 2026-12-01，老板加速令）：新线适配版此前 Web 取票口直接返回 null，
 // 央视频全表（央视/CGTN/省台主力 63 路）的 cKey 签名链断供，端点 API 地址被当流媒体直喂内核，
 // 嗅探失败报「容器格式不支持」→ 会话误判全线路不可达（云测 run 46631458862 证据实锤）。
 // 本模块按素材口径移植取票协议（签名算法逐字节一致，否则取票失败），结构/命名全新：
@@ -6,12 +6,14 @@
 //   CkeyMinter    —— 央视频 cKey 本地签名 + 取票 URL 拼装（cKey 本地生成零网络）
 //   XxteaBox      —— 内蒙古腾格里网 XXTEA 整表解密
 //   TableLocators —— 内蒙古/广西整表行级流定位
-//   WebTicketDesk —— 主编排：主机分流、5 分钟换票缓存、403/失败指数退避账、设备身份 guid 落盘
+//   WebTicketDesk —— 主编排：主机分流、票据缓存新政（服务端依据寿命+落盘持久化+过期前续票+LRU 封顶）、
+//                    403/失败指数退避账、设备身份 guid 落盘
 // UA 纪律（旧线 2026-11-27 真机实锤）：取票与内核请求统一洗过指纹的普通移动浏览器 UA，
 // 自报家门的 TaoLive/1.0 已清除；内核侧兜底 UA 由适配层统一注入。
 namespace TaoLive.Catalog;
 
 using System.Buffers.Binary;
+using System.IO;
 using System.Net.Http;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -358,7 +360,26 @@ internal static class TableLocators
 /// </summary>
 public sealed class WebTicketDesk
 {
-    private sealed class Ticket { public string PlayUrl = ""; public long FetchedAt; }
+    private sealed class Ticket
+    {
+        public string PlayUrl = "";
+        public long FetchedAt;
+        public long LifetimeSec;   // 服务端依据寿命（老板 2026-12-06 令：有字段按字段算账；0=未知不主动作废）
+        public long LastHit;       // LRU 摸底时刻（容量封顶清冷票用）
+        public bool Renewing;      // 过期前续票在途（每周期只触发一次）
+        public long NextRenewTryAt; // 续票失败后的再试最早时刻（接退避旋钮，防连环打）
+    }
+
+    private sealed class CacheDto
+    {
+        public string U = "";   // playurl
+        public string C = "";   // channelKey
+        public string E = "";   // endpoint url
+        public string K = "direct"; // ticket kind
+        public long F;          // fetchedAt
+        public long L;          // lifetimeSec
+        public long H;          // lastHit
+    }
 
     private readonly object _gate = new();
     private readonly Dictionary<string, Ticket> _cache = new();
@@ -368,11 +389,24 @@ public sealed class WebTicketDesk
     private readonly Dictionary<string, Task<string?>> _tableFlights = new();
     private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(10) };
     private readonly DeviceIdentity _passport = new();
+    private string? _cacheDir;   // 落盘目录（AttachPassportDir 注入；null=不落盘）
+    private bool _loaded;
 
-    public static readonly TimeSpan RenewInterval = TimeSpan.FromMinutes(5);
+    /// <summary>缓存容量封顶（老板 2026-12-06 令：LRU 清冷票防膨胀；全表频道数远小于此，正常不挤一台）。</summary>
+    public static int CacheCap { get; set; } = 400;
+
     // 退避起步走「重试节奏」旋钮（老板 2026-12-02 令接线，总纲「旋钮写活不写死」）：出厂 120 秒与
-    // 端壳旋钮默认档同源（AdvancedTuning.RetryBaseMs），用户调档取票冷却同步跟手
-    private static TimeSpan CooldownBase => TimeSpan.FromMilliseconds(AdvancedTuning.RetryBaseMs);
+    // 端壳旋钮默认档同源（AdvancedTuning.RetryBaseMs），用户调档取票冷却同步跟手；
+    // 后台运行档（老板 2026-12-06 令）：后台档冷却基础压半（120s→60s，封顶 2h 不变），
+    // 由 AppHost 经 RunProfile.Subscribe 推档（Shim 不引 Contracts，档位经静态口下发零重启）
+    private static TimeSpan CooldownBase => TimeSpan.FromMilliseconds(
+        BackgroundMode ? Math.Min(AdvancedTuning.RetryBaseMs, 60_000) : AdvancedTuning.RetryBaseMs);
+
+    /// <summary>后台运行档账（AppHost 经 SetBackgroundMode 推档）：true=后台档，取票冷却基础压半。</summary>
+    public static bool BackgroundMode { get; private set; }
+
+    /// <summary>后台运行档推档口（AppHost 经 RunProfile.Subscribe 装配）：前后台切换零重启。</summary>
+    public static void SetBackgroundMode(bool background) => BackgroundMode = background;
     private static readonly TimeSpan CooldownMax = TimeSpan.FromHours(2);
     private static readonly TimeSpan TableTtl = TimeSpan.FromSeconds(60);
 
@@ -404,8 +438,18 @@ public sealed class WebTicketDesk
 
     private bool _passportAttached;
 
-    /// <summary>设备身份落盘目录注入（应用私有目录；null=不落盘退化为随机）。</summary>
-    public void AttachPassportDir(string? dir) => _passport.Attach(dir);
+    /// <summary>设备身份落盘目录注入（应用私有目录；null=不落盘退化为随机）。
+    /// 票据缓存落盘同目录（老板 2026-12-06 令：缓存不跟退出走，跨启动保留——被系统杀也算退出，
+    /// 盘上缓存原封不动，下次启动读回接着用）。</summary>
+    public void AttachPassportDir(string? dir)
+    {
+        lock (_gate)
+        {
+            _cacheDir = dir;
+            LoadCacheFromDiskLocked();
+        }
+        _passport.Attach(dir);
+    }
 
     public async Task<string?> ResolveAsync(SourceEndpoint endpoint, string channelKey, string channelName)
     {
@@ -424,28 +468,49 @@ public sealed class WebTicketDesk
             return null;
         }
 
-        string? url = endpoint.Ticket switch
+        string? url;
+        long lifetimeSec = 0;
+        switch (endpoint.Ticket)
         {
-            SourceTicketKind.YspCkey => await ResolveYspAsync(endpoint.Url).ConfigureAwait(false),
-            SourceTicketKind.NmtvTable => await ResolveTableAsync("nmtv", channelName, FetchNmtvTableAsync).ConfigureAwait(false),
-            SourceTicketKind.GxtvTable => await ResolveTableAsync("gxtv", channelName, FetchGxtvTableAsync).ConfigureAwait(false),
-            SourceTicketKind.CztvPage => await ResolveCztvAsync(endpoint.Url).ConfigureAwait(false),
-            SourceTicketKind.GzstvReferer => await ResolveByRefererAsync(endpoint.Url, "https://www.gzstv.com/").ConfigureAwait(false),
-            SourceTicketKind.KankanSign => await ResolveKankanAsync(endpoint.Url).ConfigureAwait(false),
-            SourceTicketKind.JstvSign => ResolveJstvAsync(endpoint.Url),
-            SourceTicketKind.PendingFix => null, // 待修：探活复核改判的 API 地址，不放行取票也不直喂内核
-            _ => null, // Ticket 未登记：不放行 API 地址直喂内核
-        };
+            case SourceTicketKind.YspCkey:
+                (url, lifetimeSec) = await ResolveYspAsync(endpoint.Url).ConfigureAwait(false);
+                break;
+            case SourceTicketKind.NmtvTable:
+                url = await ResolveTableAsync("nmtv", channelName, FetchNmtvTableAsync).ConfigureAwait(false);
+                break;
+            case SourceTicketKind.GxtvTable:
+                url = await ResolveTableAsync("gxtv", channelName, FetchGxtvTableAsync).ConfigureAwait(false);
+                break;
+            case SourceTicketKind.CztvPage:
+                url = await ResolveCztvAsync(endpoint.Url).ConfigureAwait(false);
+                break;
+            case SourceTicketKind.GzstvReferer:
+                url = await ResolveByRefererAsync(endpoint.Url, "https://www.gzstv.com/").ConfigureAwait(false);
+                break;
+            case SourceTicketKind.KankanSign:
+                url = await ResolveKankanAsync(endpoint.Url).ConfigureAwait(false);
+                break;
+            case SourceTicketKind.JstvSign:
+                url = ResolveJstvAsync(endpoint.Url);
+                break;
+            case SourceTicketKind.PendingFix:
+                url = null; // 待修：探活复核改判的 API 地址，不放行取票也不直喂内核
+                break;
+            default:
+                url = null; // Ticket 未登记：不放行 API 地址直喂内核
+                break;
+        }
         if (string.IsNullOrEmpty(url))
         {
             Reporter?.Invoke($"[取票] {host} 失败（返回空）");
             return null;
         }
-        PutCache(key, url, channelKey, endpoint, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        PutCache(key, url, channelKey, endpoint, DateTimeOffset.UtcNow.ToUnixTimeSeconds(), lifetimeSec);
         return url;
     }
 
-    /// <summary>坏票轮换：按 playurl 反查端点，作废旧票并重取（清单 403 换新票口径）。</summary>
+    /// <summary>坏票轮换：按 playurl 反查端点，作废旧票并重取（清单 403 换新票口径）。
+    /// 服务端拒绝即重取（老板 2026-12-06 令）：不加频控不等待，重取成功 PutCache 马上回填缓存。</summary>
     public async Task<string?> ReissueAsync(string failingUrl)
     {
         string? channelKey;
@@ -457,6 +522,7 @@ public sealed class WebTicketDesk
             endpoint = hit.Endpoint;
             _cache.Remove($"{channelKey}|{hit.Endpoint.Url}");
             _byPlayUrl.Remove(failingUrl);
+            SaveCacheToDiskLocked();
         }
         Reporter?.Invoke("[取票] 坏票轮换：旧票作废重取");
         return await ResolveAsync(endpoint!, channelKey!, channelKey!).ConfigureAwait(false);
@@ -464,18 +530,29 @@ public sealed class WebTicketDesk
 
     public void Invalidate(string channelKey, string endpointUrl)
     {
-        lock (_gate) _cache.Remove($"{channelKey}|{endpointUrl}");
+        lock (_gate)
+        {
+            if (_cache.Remove($"{channelKey}|{endpointUrl}")) SaveCacheToDiskLocked();
+        }
     }
 
     public void FlushCacheNow()
     {
-        lock (_gate) { _cache.Clear(); _byPlayUrl.Clear(); }
+        lock (_gate)
+        {
+            _cache.Clear();
+            _byPlayUrl.Clear();
+            SaveCacheToDiskLocked(); // 全清同步落盘（空档覆盖），防下次启动读回已清票
+        }
     }
 
     // ---- 央视频：cKey 取票（iretcode=0 → playurl；失败入退避账） -------------------
+    // 服务端依据寿命（老板 2026-12-06 令）：应答带 vkey_renew_interval 字段则按它算账
+    // （社区实测常提前 403，只当预期寿命不当真——真失效由坏票轮换马上重取兜住）
 
-    private async Task<string?> ResolveYspAsync(string entryUrl)
+    private async Task<(string? Ticket, long LifetimeSec)> ResolveYspAsync(string entryUrl)
     {
+        long lifetimeSec = 0;
         long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         string? Get(string k)
         {
@@ -483,7 +560,7 @@ public sealed class WebTicketDesk
             return m.Success ? Uri.UnescapeDataString(m.Groups[1].Value) : null;
         }
         var (cnlid, livepid, defn) = (Get("cnlid"), Get("livepid"), Get("defn"));
-        if (cnlid is null || livepid is null) return null;
+        if (cnlid is null || livepid is null) return (null, 0);
 
         var ticketUrl = CkeyMinter.BuildTicketUrl(cnlid, livepid, defn ?? "hd", now, Guid);
         string? body;
@@ -494,11 +571,11 @@ public sealed class WebTicketDesk
             using var resp = await _http.SendAsync(req).ConfigureAwait(false);
             body = await ReadCappedAsync(resp).ConfigureAwait(false);
         }
-        catch { return null; } // 网络级失败不进冷却，返回 null 走会话自救
+        catch { return (null, 0); } // 网络级失败不进冷却，返回 null 走会话自救
         if (body is null)
         {
             MarkCooldown(entryUrl, DateTime.UtcNow);
-            return null;
+            return (null, 0);
         }
         var code = Regex.Match(body, "\"iretcode\"\\s*:\\s*(\\d+)");
         var raw = Regex.Match(body, "\"playurl\"\\s*:\\s*\"([^\"]+)\"");
@@ -507,11 +584,14 @@ public sealed class WebTicketDesk
             // \u0026 清洗（2026-12-03 探针实锤）：ysp playurl JSON 转义的 & 未解码会让内核当普通
             // 字符拼进 query，鉴权参数断裂 403。与探针同款清洗，\/ 转义同口处理。
             var playurl = UpgradeHttps(raw.Groups[1].Value.Replace("\\/", "/").Replace("\\u0026", "&"));
-            Reporter?.Invoke("[取票] bkliveinfo.ysp.cctv.cn 成功（cKey 本地签名）");
-            return playurl;
+            var renew = Regex.Match(body, "\"vkey_renew_interval\"\\s*:\\s*(\\d+)");
+            if (renew.Success && long.TryParse(renew.Groups[1].Value, out var v) && v > 0)
+                lifetimeSec = v; // 服务端给的预期寿命（秒）
+            // 日志瘦身令 2026-12-06：取票成功属正常进展，不落账（失败/退避/坏票仍落账）
+            return (playurl, lifetimeSec);
         }
         MarkCooldown(entryUrl, DateTime.UtcNow);
-        return null;
+        return (null, 0);
     }
 
     // ---- 浙江 cztv：入口页抓 m3u8 → CDN auth_key 签名（旧线逐字移植） ----------------
@@ -571,7 +651,7 @@ public sealed class WebTicketDesk
         }
         catch { return null; }
         var m = M3u8Regex.Match(body.Replace("\\/", "/"));
-        if (m.Success) Reporter?.Invoke("[取票] kapi.kankanews.com 成功（MD5 排序签名）");
+        // 日志瘦身令 2026-12-06：取票成功不落账
         return m.Success ? m.Value : null;
     }
 
@@ -582,7 +662,7 @@ public sealed class WebTicketDesk
         var m = Regex.Match(url, "lived\\.jstv\\.com/([a-z0-9]+)pro\\.m3u8", RegexOptions.IgnoreCase);
         if (!m.Success) return url;
         var signed = JstvSign.PlayUrl(m.Groups[1].Value, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
-        Reporter?.Invoke("[取票] lived.jstv.com 签名补链");
+        // 日志瘦身令 2026-12-06：签名补链属正常进展，不落账
         return signed;
     }
 
@@ -614,7 +694,7 @@ public sealed class WebTicketDesk
         var json = await FetchTableCachedAsync(sourceKey, fetch).ConfigureAwait(false);
         if (string.IsNullOrEmpty(json)) return null;
         var url = sourceKey == "nmtv" ? TableLocators.NmtvLocate(json, channelName) : TableLocators.GxtvLocate(json, channelName);
-        if (!string.IsNullOrEmpty(url)) Reporter?.Invoke($"[取票] {sourceKey} 整表命中：{channelName}");
+        // 日志瘦身令 2026-12-06：整表命中属正常进展，不落账
         return url;
     }
 
@@ -687,30 +767,191 @@ public sealed class WebTicketDesk
     }
 
     // ---- 缓存 / 退避账 ----------------------------------------------------------------
+    // 票据缓存新政（老板 2026-12-06 令）：客户端永不主动作废票——废除 5 分钟到期弃票，
+    // 命中不看年龄；有服务端依据寿命的按字段算账，没字段的一直用；真失效（403/流提前结束）
+    // 走坏票轮换马上重取；有寿命的票到期前触发一次静默续票；落盘持久化跨启动保留；
+    // LRU 容量封顶清冷票；正播中的票不受过期限（服务端不死一直用）。
 
     private bool TryGet(string key, long nowEpoch, out string? url)
     {
         lock (_gate)
         {
             url = null;
-            return _cache.TryGetValue(key, out var t)
-                && nowEpoch - t.FetchedAt < (long)RenewInterval.TotalSeconds
-                && !string.IsNullOrEmpty(t.PlayUrl)
-                && (url = t.PlayUrl) != null;
+            if (!_cache.TryGetValue(key, out var t) || string.IsNullOrEmpty(t.PlayUrl)) return false;
+            // 有服务端依据寿命的票：过了预期寿命按过期走（重取回填）；没依据的永不过期
+            if (t.LifetimeSec > 0 && nowEpoch - t.FetchedAt >= t.LifetimeSec) return false;
+            t.LastHit = nowEpoch; // LRU 摸底
+            url = t.PlayUrl;
+            MaybeTriggerRenewalLocked(t, key, nowEpoch); // 过期前触发续票（有寿命依据的源）
+            return true;
         }
     }
 
-    private void PutCache(string key, string playUrl, string channelKey, SourceEndpoint endpoint, long nowEpoch)
+    private void PutCache(string key, string playUrl, string channelKey, SourceEndpoint endpoint, long nowEpoch,
+        long lifetimeSec = 0)
     {
         lock (_gate)
         {
             var old = _cache.TryGetValue(key, out var t) ? t.PlayUrl : null;
             if (!string.IsNullOrEmpty(old)) _byPlayUrl.Remove(old!);
-            _cache[key] = new Ticket { PlayUrl = playUrl, FetchedAt = nowEpoch };
+            _cache[key] = new Ticket
+            {
+                PlayUrl = playUrl,
+                FetchedAt = nowEpoch,
+                LifetimeSec = lifetimeSec,
+                LastHit = nowEpoch,
+                Renewing = false,
+            };
             _byPlayUrl[playUrl] = (playUrl, channelKey, endpoint);
             _cooldown.Remove(key); // 取票成功=退避全额恢复
+            EvictLruLocked();      // 容量封顶：超限清最冷票
+            SaveCacheToDiskLocked();
         }
     }
+
+    /// <summary>LRU 容量封顶：超限清 LastHit 最旧的票（冷票先走，热票不动）。</summary>
+    private void EvictLruLocked()
+    {
+        while (_cache.Count > CacheCap)
+        {
+            string? coldest = null;
+            long coldestHit = long.MaxValue;
+            string? coldestUrl = null;
+            foreach (var (k, v) in _cache)
+            {
+                if (v.LastHit < coldestHit)
+                {
+                    coldestHit = v.LastHit;
+                    coldest = k;
+                    coldestUrl = v.PlayUrl;
+                }
+            }
+            if (coldest is null || coldestUrl is null) break;
+            if (!string.IsNullOrEmpty(coldestUrl)) _byPlayUrl.Remove(coldestUrl);
+            _cache.Remove(coldest);
+        }
+    }
+
+    /// <summary>过期前触发续票（老板 2026-12-06 令）：有服务端寿命依据的票，走到预期寿命 2/3
+    /// 由后台静默换新票回填缓存，换台永远拿新鲜票；每张票一个续票周期只触发一次，不循环轰炸；
+    /// 续票失败接退避旋钮再试，不打连环。须在 _gate 锁内调用。</summary>
+    private void MaybeTriggerRenewalLocked(Ticket t, string key, long nowEpoch)
+    {
+        if (t.LifetimeSec <= 0 || t.Renewing) return;
+        long age = nowEpoch - t.FetchedAt;
+        if (age < t.LifetimeSec * 2 / 3) return;          // 未到续票窗口
+        if (nowEpoch < t.NextRenewTryAt) return;           // 上次续票失败，退避中
+        if (!_byPlayUrl.TryGetValue(t.PlayUrl, out var hit)) return;
+        t.Renewing = true;
+        var (channelKey, endpoint) = (hit.ChannelKey, hit.Endpoint);
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var fresh = await ResolveAsync(endpoint, channelKey, channelKey).ConfigureAwait(false);
+                if (string.IsNullOrEmpty(fresh))
+                {
+                    // 续票失败：旧票保留继续用（真失效由坏票轮换兜住），退避后再试
+                    lock (_gate)
+                    {
+                        if (_cache.TryGetValue(key, out var cur) && cur.Renewing)
+                        {
+                            cur.Renewing = false;
+                            cur.NextRenewTryAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds()
+                                + (long)CooldownBase.TotalSeconds;
+                        }
+                    }
+                }
+                // 成功路径：PutCache 已换新票重置周期，无需再记账
+            }
+            catch
+            {
+                lock (_gate)
+                {
+                    if (_cache.TryGetValue(key, out var cur) && cur.Renewing)
+                    {
+                        cur.Renewing = false;
+                        cur.NextRenewTryAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds()
+                            + (long)CooldownBase.TotalSeconds;
+                    }
+                }
+            }
+        });
+    }
+
+    // ---- 票据缓存落盘（老板 2026-12-06 令：不跟退出走，跨启动保留；随取随写，被杀最多丢最后一张） ----
+
+    private string CacheFilePath => Path.Combine(_cacheDir ?? "", "ticket-cache.json");
+
+    private void SaveCacheToDiskLocked()
+    {
+        if (string.IsNullOrEmpty(_cacheDir)) return; // 未注入目录（测试桩）不落盘
+        try
+        {
+            var dto = new Dictionary<string, CacheDto>(_cache.Count, StringComparer.Ordinal);
+            foreach (var (k, v) in _cache)
+            {
+                if (!_byPlayUrl.TryGetValue(v.PlayUrl, out var hit)) continue;
+                dto[k] = new CacheDto
+                {
+                    U = v.PlayUrl,
+                    C = hit.ChannelKey,
+                    E = hit.Endpoint.Url,
+                    K = hit.Endpoint.Ticket.ToString(),
+                    F = v.FetchedAt,
+                    L = v.LifetimeSec,
+                    H = v.LastHit,
+                };
+            }
+            var json = System.Text.Json.JsonSerializer.Serialize(dto,
+                new System.Text.Json.JsonSerializerOptions { WriteIndented = false });
+            File.WriteAllText(CacheFilePath, json);
+        }
+        catch { /* 落盘不致命：失败保留内存账，下次变更再写 */ }
+    }
+
+    private void LoadCacheFromDiskLocked()
+    {
+        if (_loaded || string.IsNullOrEmpty(_cacheDir)) return;
+        _loaded = true;
+        try
+        {
+            var path = CacheFilePath;
+            if (!File.Exists(path)) return;
+            var json = File.ReadAllText(path);
+            var dto = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, CacheDto>>(json,
+                new System.Text.Json.JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+            if (dto is null) return;
+            foreach (var (k, d) in dto)
+            {
+                if (string.IsNullOrEmpty(d.U) || string.IsNullOrEmpty(d.C) || string.IsNullOrEmpty(d.E)) continue;
+                var endpoint = new SourceEndpoint(d.E, SourceKind.Web, 1, ParseKind(d.K));
+                _cache[k] = new Ticket
+                {
+                    PlayUrl = d.U,
+                    FetchedAt = d.F,
+                    LifetimeSec = d.L,
+                    LastHit = d.H > 0 ? d.H : d.F,
+                };
+                _byPlayUrl[d.U] = (d.U, d.C, endpoint);
+            }
+        }
+        catch { /* 读回不致命：坏档当空缓存，照常取票 */ }
+    }
+
+    /// <summary>落盘票种字符串 → 端点枚举（口径同 SessionView.ParseTicketKind，未登记按 direct）。</summary>
+    private static SourceTicketKind ParseKind(string? kind) => kind?.ToLowerInvariant() switch
+    {
+        "yspckey" => SourceTicketKind.YspCkey,
+        "cztvpage" => SourceTicketKind.CztvPage,
+        "gzstvreferer" => SourceTicketKind.GzstvReferer,
+        "kankansign" => SourceTicketKind.KankanSign,
+        "nmtvtable" => SourceTicketKind.NmtvTable,
+        "gxtvtable" => SourceTicketKind.GxtvTable,
+        "jstvsign" => SourceTicketKind.JstvSign,
+        "pendingfix" => SourceTicketKind.PendingFix,
+        _ => SourceTicketKind.Direct,
+    };
 
     private void MarkCooldown(string channelId, DateTime now)
     {
@@ -718,7 +959,9 @@ public sealed class WebTicketDesk
         {
             int streak = _cooldown.TryGetValue(channelId, out var cur) ? cur.Streak + 1 : 1;
             long ms = (long)CooldownBase.TotalMilliseconds;
-            for (int i = 1; i < streak; i++)
+            // 解法3（老板 2026-12-06 令）：同因连续 3 次内维持基础冷却，第 4 次起才逐次翻倍
+            // （封顶 2h 不动；取票成功=退避全额恢复，口径不变）
+            for (int i = 3; i < streak; i++)
             {
                 ms *= 2;
                 if (ms >= (long)CooldownMax.TotalMilliseconds) { ms = (long)CooldownMax.TotalMilliseconds; break; }

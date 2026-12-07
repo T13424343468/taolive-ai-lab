@@ -5,6 +5,7 @@ using Android.OS;
 using Android.Views;
 using Android.Views.Animations;
 using Android.Widget;
+using TaoAura.Video;
 using TaoLive.App;
 using TaoLive.Foundation;
 using TaoLive.Model;
@@ -38,8 +39,11 @@ public partial class MainActivity
     private TextView? _diagExportBtn, _diagCloseBtn;
     private FrameLayout? _advOverlay;
     private ScrollView? _advScroll;
-    /// <summary>进阶调优显式焦点序列（#61 同口径）：每行 −、+ 两位，末尾 还原、关闭——恒为两位一行，上下移一位跨两位。</summary>
+    /// <summary>进阶调优显式焦点序列（2026-12-08 老板令改档位选择模式）：每行一位（档位行/动作行），
+    /// 末尾 还原、关闭同行两位；上下键按行号账跨行，左右键=当前行切档（按钮行=行内移焦点）。</summary>
     private readonly List<TextView> _advCells = new();
+    private readonly List<int> _advCellRow = new(); // 焦点行号账（与 _advCells 平行）：上下键按行跨，左右键行内切档
+    private readonly List<Action<int>?> _advCellSteps = new(); // 切档账（与 _advCells 平行）：委托挂 C# 侧不挂 Tag（Tag 是 Java.Lang.Object，托管委托存取两端都编译不过 CS0029/CS0039）
     private FrameLayout? _licenseOverlay;
     private ScrollView? _licenseScroll;
     private TextView? _licenseCloseBtn;
@@ -68,11 +72,14 @@ public partial class MainActivity
 
     /// <summary>灌速探针预热（vc89 老板拍板「一次平稳」）：弱线起播期后台焐热下一条备线的票——
     /// 走既有 TicketResolver 取票链路落缓存，干库秒切时零取票等待。不切线不动画面；
-    /// 仅前台会话发车，后台线程跑（探针信号在会话泵线程），失败照常走既有自救不碍事。</summary>
+    /// 仅前台会话发车，后台线程跑（探针信号在会话泵线程），失败照常走既有自救不碍事。
+    /// vc 先攒后切（与 Phone 包7 同步）：票焐热后立刻让备源在缓存攒水，攒满 7 秒回调切线
+    /// （会话层三重闸把住：只在起播攒流期、备源仍是下一条才切）——切换瞬间秒出画不黑屏。</summary>
     private void OnSessionWeakFill(object? sender, SourceEndpoint endpoint)
     {
         if (sender is not SessionView s || !ReferenceEquals(s, _manager.Current)) return;
         if (s.CurrentChannel is not { } ch || !endpoint.IsValid) return;
+        KickPrecheckSoon(); // 优化6：弱线沿踢预检（弱网才跑的事件驱动口径，健康点账本照旧）
         _ = Task.Run(async () =>
         {
             try
@@ -84,8 +91,14 @@ public partial class MainActivity
                     lease = await sched.AcquireAsync(TaoLive.Services.OutboundScheduler.Lane.Ticket, CancellationToken.None).ConfigureAwait(false);
                 using (lease)
                 {
-                    await _resolver.ResolveAsync(endpoint, ch.Id, ch.Name).ConfigureAwait(false);
-                    CrashNet.Record($"[预热] {ch.Name} 备线票焐热完成（灌速探针）");
+                    var url = await _resolver.ResolveAsync(endpoint, ch.Id, ch.Name).ConfigureAwait(false);
+                    if (string.IsNullOrEmpty(url))
+                    {
+                        CrashNet.Record($"[预热] {ch.Name} 备线票焐热未成照常走既有自救");
+                        return;
+                    }
+                    // 日志瘦身令 2026-12-06：焐热完成属正常进展，不落账（焐热未成仍落账）
+                    StartBackupPrefill(ch, url, s, endpoint); // 灌水版：票焐热后备源建连灌水，攒满即秒切
                 }
             }
             catch (Exception ex)
@@ -93,6 +106,24 @@ public partial class MainActivity
                 CrashNet.Record($"[预热] {ch.Name} 备线票焐热未成照常走既有自救：{ex.Message}");
             }
         });
+    }
+
+    private TaoLive.Cache.BackupPrefill? _backupPrefill; // 灌水版：当前备源灌水器（换台/换线/出画即停）
+
+    /// <summary>备源灌水器接线（与 Phone 包7 同步）：焐热的备源票交给 BackupPrefill
+    /// 顺序拉清单逐片灌水，攒满开画门槛回调切主线程走 NotifyBackupWaterReady（会话层三重闸把住：
+    /// 只在攒流期切、备源仍是下一条、prepared 豁免限速闸但仍记账）。新预热发车先停旧灌水（换线重记）；
+    /// 当前源出画即停（HandleSessionStateChanged Playing 清账）；迟到回调由三重闸作废。</summary>
+    private void StartBackupPrefill(Channel ch, string url, SessionView s, SourceEndpoint endpoint)
+    {
+        _backupPrefill?.Dispose();
+        var prefill = new TaoLive.Cache.BackupPrefill(url, new TaoLive.Players.SegmentHttpTransport(),
+            AdvancedTuning.PrefetchWindowSec * 1000, () => RunOnUiThread(() =>
+            {
+                if (ReferenceEquals(s, _manager.Current)) s.NotifyBackupWaterReady(endpoint);
+            }));
+        _backupPrefill = prefill;
+        prefill.Start();
     }
 
     // —— ⑨「去系统设置」三级跳（v1.0.9 拍板口径）：对口设置页 → 系统设置总入口 → 文字指引 ——
@@ -258,8 +289,20 @@ public partial class MainActivity
         }
         protected override void OnMeasure(int widthMeasureSpec, int heightMeasureSpec)
         {
-            base.OnMeasure(widthMeasureSpec,
-                MeasureSpec.MakeMeasureSpec(_maxHeight, MeasureSpecMode.AtMost));
+            // vc113 修（与 Phone 同步）：原写法恒以 AtMost(_maxHeight) 覆盖父级高度规格——
+            // 父级给 Exactly（面板内定高）也被推翻，且上限不受父级尺寸钳制，滚动容器可量出超出父级的自然高，
+            // 内容整体下探后触摸目标与视觉错位。改为尊重父级规格：Exactly 原样透传，其余档位钳到 min(父级尺寸, 上限)。
+            var mode = MeasureSpec.GetMode(heightMeasureSpec);
+            var size = MeasureSpec.GetSize(heightMeasureSpec);
+            if (mode == MeasureSpecMode.Exactly)
+            {
+                base.OnMeasure(widthMeasureSpec, heightMeasureSpec);
+                return;
+            }
+            int cap = _maxHeight == int.MaxValue
+                ? (mode == MeasureSpecMode.Unspecified ? (1 << 30) - 1 : size)
+                : Math.Min(_maxHeight, mode == MeasureSpecMode.Unspecified ? (1 << 30) - 1 : size);
+            base.OnMeasure(widthMeasureSpec, MeasureSpec.MakeMeasureSpec(Math.Max(0, cap), MeasureSpecMode.AtMost));
         }
     }
 
@@ -316,9 +359,9 @@ public partial class MainActivity
         // 共享水代理，几路进水叠着喂画面；关=回单链路。蜂窝辅助为手机特有，不搬；流量引导询问框为手机特有，不弹。
         AddRow($"多源叠加加速：{(_prefs.GetBoolean("multisource_boost", true) ? "开" : "关")}",
             ToggleMultiSourceBoost, "#F7F5EE");
-        // 音画质增强（2026-12-04 老板令「电视版Ai版落地，功能全面对齐手机端」）：
-        // 对齐手机端设置页口径——引擎总闸，两版共享，默认开（老板 2026-12-04 00:54 令全线默认开）
-        AddRow($"音画质增强：{(AuraWiring.Enabled ? "开" : "关")}", ToggleAura, "#F7F5EE");
+        // 画质四档（2026-12-08 老板定稿令+增补源质档，电视端同步手机）：自然/标准/影院/源质，
+        // 无开关无自定义，默认标准；点行循环切档即时生效（源质=关，直出音画）。
+        AddRow($"画质档位：{PresetName(AuraWiring.LoadPreset(_prefs))}", CycleQualityPreset, "#F7F5EE");
         AddRow($"显示大小：{DisplaySizeLabel()}", CycleDisplaySize, "#F7F5EE");
         // 画质档位（接线4，老板 2026-12-02 令「按源设置」）：点按循环换档，按当前源记账落盘即时生效
         AddRow($"画质：{QualityLabel()}", CycleQuality, "#F7F5EE");
@@ -414,15 +457,24 @@ public partial class MainActivity
         ShowToast(next ? "多源叠加加速：开（网线+WiFi 双通道）" : "多源叠加加速：关");
     }
 
-    /// <summary>音画质增强开关（2026-12-04 老板令「电视版Ai版落地，功能全面对齐手机端」）：
-    /// 对齐手机端 ToggleAura 口径——切换并持久化，经 AuraWiring 同步引擎开关与挂点工厂；
-    /// 引擎任何异常只关站回直出，播放不受影响。</summary>
-    private void ToggleAura()
+    /// <summary>画质四档循环切档（2026-12-08 老板定稿令，电视端同步手机）：自然→标准→影院→源质循环，
+    /// 点行即切、即时生效，经 AuraWiring 持久化并同步引擎；引擎任何异常只落日志，播放不受影响。</summary>
+    private void CycleQualityPreset()
     {
-        AuraWiring.SetEnabled(_prefs!, !AuraWiring.Enabled);
+        var next = (AuraQualityPreset)(((int)AuraWiring.LoadPreset(_prefs!) + 1) % 4);
+        AuraWiring.SetQualityPreset(_prefs!, next);
         RefreshSettingsRows();
-        ShowToast(AuraWiring.Enabled ? "音画质增强：开" : "音画质增强：关");
+        ShowToast($"画质档位：{PresetName(next)}");
     }
+
+    /// <summary>档位显示名（与老板定稿口径一致：自然/标准/影院/源质）。</summary>
+    private static string PresetName(AuraQualityPreset p) => p switch
+    {
+        AuraQualityPreset.Natural => "自然",
+        AuraQualityPreset.Cinema => "影院",
+        AuraQualityPreset.Source => "源质",
+        _ => "标准",
+    };
 
     /// <summary>加工站账行钩子（分树 2026-12-05）：版本分支实现（AI 版=AI 能力账）；无实现=调用剔除。</summary>
     partial void AppendStageAccount(ref string aiLine);
@@ -431,7 +483,7 @@ public partial class MainActivity
     // 老板令 2026-11-26「拉源避开播放，不能影响播放」：播放/热备在跑一律暂缓，挂起待停播自动补跑；
     // 试活并发≤2、单次取样≤64KB，拉源流量绝不与播放抢道。
 
-    private static bool _subEnabled = false; // 源订阅开关（默认关；与偏好 sub_enabled 同步）
+    private static bool _subEnabled = true; // 源订阅开关（默认开，与 Phone 同口径；启动读偏好回填，static 初始值仅影响读回前窗口）
     private static bool _subRefreshPending = false; // 播放中挂起的刷新（停播后自动补跑）
     private static bool _subStartupPendingRun; // 启动延迟的首跑标记（补跑时静默不弹提示）
     private const long SubBusyRecheckMs = 30_000; // 挂起补跑轮询节拍
@@ -592,31 +644,31 @@ public partial class MainActivity
     /// 纯解析无副作用，行格式与打点侧（MainActivity 埋点/取票/连接失败）逐一对齐，不猜行文。</summary>
     internal static string BuildRunStats(string log)
     {
-        int startupOk = 0, startupStall = 0; string lastStartup = "";
-        int smoothOk = 0, smoothStall = 0;
+        int startupStall = 0;
+        int smoothStall = 0;
         int videoIdle = 0, failover = 0; string lastFailover = "";
-        int connFail = 0, playerErr = 0, ticketOk = 0, ticketFail = 0, uncaught = 0;
+        int connFail = 0, playerErr = 0, ticketFail = 0, uncaught = 0;
         foreach (var raw in log.Split('\n'))
         {
             var line = raw.TrimEnd();
-            if (line.Contains("[起播流畅]")) { startupOk++; lastStartup = line[(line.IndexOf("[起播流畅]", StringComparison.Ordinal) + 6)..].Trim(); }
-            else if (line.Contains("[画面平稳]")) { if (line.Contains("疑似卡顿")) smoothStall++; else smoothOk++; }
+            if (line.Contains("[起播流畅]")) startupStall++; // 日志瘦身令 2026-12-06：正常起播行不落账，此行只剩含卡顿疑点的
+            else if (line.Contains("[画面平稳]")) smoothStall++; // 同令：正常帧间隔行不落账，此行只剩疑似卡顿的
             else if (line.Contains("[视频停滞]")) videoIdle++;
             else if (line.Contains("[换源黑屏]")) { failover++; lastFailover = line[(line.IndexOf("[换源黑屏]", StringComparison.Ordinal) + 6)..].Trim(); }
             else if (line.Contains("(player error", StringComparison.Ordinal)) playerErr++;
             else if (line.Contains("[ConnectFailure]")) connFail++;
-            else if (line.Contains("[取票]")) { if (line.Contains("成功")) ticketOk++; else ticketFail++; }
+            else if (line.Contains("[取票]")) ticketFail++; // 同令：取票成功行不落账，此行只剩失败/退避/坏票
             else if (line.Contains("未捕获异常")) uncaught++;
         }
+        // 日志瘦身令 2026-12-06：正常行不落账，统计只出异常读数
         return
             "—— 播放流畅（近期台账）——\n" +
-            $"起播到平稳：{startupOk} 次（{lastStartup}）\n" +
             $"起播窗卡顿：{startupStall} 次 · 平稳轮询疑点：{smoothStall} 轮\n" +
             $"视频停滞（白屏只出声排查锚点）：{videoIdle} 次\n" +
             $"换源恢复出画：{failover} 次（{lastFailover}）\n\n" +
             "—— 稳定性 ——\n" +
             $"全线路不可达：{connFail} 次 · 换源播放器报错：{playerErr} 次\n" +
-            $"取票：成功 {ticketOk} · 失败 {ticketFail}\n" +
+            $"取票失败：{ticketFail} 次\n" +
             $"未捕获异常：{uncaught} 次\n\n" +
             "统计范围：近期 1MB 台账（轮转两代封顶）";
     }
@@ -670,6 +722,7 @@ public partial class MainActivity
             clean.SetPadding(pad, Dp(14), pad, Dp(14));
             clean.Click += (_, _) =>
             {
+                // 直接清理（老板令 2026-12-07「询问框可以直接去掉 清理就直接清理即可」）：二次确认浮层拆除
                 try { System.IO.File.Delete(path.AbsolutePath!); ShowToast("崩溃日志已清空"); }
                 catch { ShowToast("清理失败，请重试"); }
                 CloseCrashPanel();
@@ -1095,60 +1148,40 @@ public partial class MainActivity
             box.AddView(scroll, new LinearLayout.LayoutParams(-1, 0, 1f));
             _advScroll = scroll;
             _advCells.Clear(); // 重建面板即重建焦点序列（窗口唯一令，旧面板已随关随清）
+            _advCellSteps.Clear(); // 切档账同步清（与 _advCells 平行）
 
             var refreshers = new List<Action>();
+            int rowCounter = 0; // 行号账：档位行/动作行各占一行，还原/关闭同行
 
-            // 加减号交互：每项「− 当前值 +」——值纯展示不落光标，光标只在 −/+ 两个焦点位间移；
-            // 加减真改值且有界：预设最大/最小档，到边界即停不回绕，边界处对应钮灰显。
-            // zeroAsUnlimited：仅「不限制」哨兵旋钮（缓冲上限）置真——0 当最大档参与秩比较；
-            // 其余旋钮 0 是真实最小档，按数值比（vc3 全局秩修误伤第一旋钮，老板 12-03 真机实锤）。
-            void AddKnob(string desc, int[] steps, Func<string> valueText, Action<int> set, Func<int> cur, bool zeroAsUnlimited = false)
+            // 档位选择交互（2026-12-08 老板令「操作模式都改成档位选择」）：每行=「名称（默认 X）：当前值」，
+            // 确认键/右键=下一档、左键=上一档（循环回绕，与画质档位行同口径）；上下键=跨行。
+            // 焦点态朱砂底（StyleOverlayButton），值即时刷新即时生效；单页压缩：说明与值同行，无独立说明行。
+            void AddPreset(string desc, int[] steps, Func<string> valueText, Action<int> set, Func<int> cur, bool zeroAsUnlimited = false)
             {
-                var row = new LinearLayout(this) { Orientation = Orientation.Horizontal };
-                // 对齐修法（2026-12-04 老板令「排查其它页面类似问题」）：行内 − / 值 / + 三元素同中心对齐——
-                // 按钮定高 40dp、值文本 wrap，不设居中时值文本贴顶，与按钮中心错位（与手机设置行同病同治）。
-                row.SetGravity(GravityFlags.CenterVertical);
-                row.SetPadding(Dp(24), Dp(12), Dp(24), Dp(2));
+                var cell = new TextView(this) { Gravity = GravityFlags.CenterVertical };
+                cell.TextSize = UiScale.Item;
+                cell.SetTextColor(Color.ParseColor("#F7F5EE"));
+                InkTranslucency.ApplyReadabilityShadow(cell);
+                cell.SetPadding(Dp(24), Dp(7), Dp(24), Dp(7));
+                StyleOverlayButton(cell, InkTranslucency.AccentFocusDrawable()); // 焦点态加重：朱砂底
 
-                var minus = new TextView(this) { Text = "−", Gravity = GravityFlags.Center };
-                var value = new TextView(this) { Gravity = GravityFlags.Start }; // 值靠左与说明对齐
-                var plus = new TextView(this) { Text = "+", Gravity = GravityFlags.Center };
-
-                int btn = Dp(40);
-                void StyleKnob(TextView b)
+                void Step(int dir)
                 {
-                    StyleOverlayButton(b, InkTranslucency.AccentFocusDrawable()); // 选中态加重：朱砂底
-                    b.TextSize = UiScale.Item;
+                    int ci = Array.FindIndex(steps, s => Rank(s, zeroAsUnlimited) == Rank(cur(), zeroAsUnlimited));
+                    if (ci < 0) ci = 0;
+                    int ni = (ci + dir + steps.Length) % steps.Length; // 档位循环：到尾回首档（与画质档位行一致）
+                    set(steps[ni]);
+                    SaveAdvancedTuning();
+                    Refresh();
                 }
-                StyleKnob(minus);
-                StyleKnob(plus);
-                value.Focusable = false;
-                value.TextSize = UiScale.Item;
-                value.SetTextColor(Color.ParseColor("#F7F5EE"));
-                value.SetPadding(Dp(12), 0, Dp(12), 0);
-                InkTranslucency.ApplyReadabilityShadow(value);
+                cell.Click += (_, _) => Step(1); // 确认键=下一档
+                cell.Text = $"{valueText()}（{desc}）";
+                body.AddView(cell, new LinearLayout.LayoutParams(-1, -2) { TopMargin = Dp(2) });
+                _advCells.Add(cell);
+                _advCellSteps.Add(Step); // 左右键切档由 AdvFocusMove 消费（UI 焦点不动；委托挂 C# 侧平行账，不挂 Tag）
+                _advCellRow.Add(rowCounter++);
 
-                minus.Click += (_, _) => { if (Rank(cur(), zeroAsUnlimited) > Rank(steps[0], zeroAsUnlimited)) { set(PrevStep(steps, cur(), zeroAsUnlimited)); SaveAdvancedTuning(); Refresh(); } };
-                plus.Click += (_, _) => { if (Rank(cur(), zeroAsUnlimited) < Rank(steps[^1], zeroAsUnlimited)) { set(NextStep(steps, cur(), zeroAsUnlimited)); SaveAdvancedTuning(); Refresh(); } };
-                row.AddView(minus, new LinearLayout.LayoutParams(btn, btn));
-                row.AddView(value, new LinearLayout.LayoutParams(0, -2, 1f));
-                row.AddView(plus, new LinearLayout.LayoutParams(btn, btn));
-                body.AddView(row);
-                _advCells.Add(minus); // 显式焦点序列：每行 −、+ 两位（上下移一位跨两位的不变量）
-                _advCells.Add(plus);
-
-                var sub = new TextView(this) { Text = desc, TextSize = UiScale.Caption };
-                sub.SetTextColor(Color.ParseColor(InkTranslucency.TextSecondary));
-                InkTranslucency.ApplyReadabilityShadow(sub);
-                sub.SetPadding(Dp(24), 0, Dp(24), Dp(8));
-                body.AddView(sub);
-
-                void Refresh()
-                {
-                    value.Text = valueText();
-                    minus.Alpha = Rank(cur(), zeroAsUnlimited) <= Rank(steps[0], zeroAsUnlimited) ? 0.35f : 1f; // 边界灰显：到头即停（秩比较，「不限制」当最大档）
-                    plus.Alpha = Rank(cur(), zeroAsUnlimited) >= Rank(steps[^1], zeroAsUnlimited) ? 0.35f : 1f;
-                }
+                void Refresh() => cell.Text = $"{valueText()}（{desc}）";
                 refreshers.Add(Refresh);
                 Refresh();
             }
@@ -1159,47 +1192,47 @@ public partial class MainActivity
             // 旋钮⑥口径差修复（方案④，自决=改 UI 说明文案不动内核）：本旋钮实际只喂预防性换源
             // 触发线（弱灌线=min(7s, 档位×0.5s)），起播定位由内核按源窗口自动取最深、
             // 不随此档——原「播放落后」行名与说明误导口径，改「预防性换源灵敏度」如实告知。
-            AddKnob("换备线多勤快：越小越勤越抗卡（默认 0）",
+            AddPreset("默认 0",
                 AdvLagSecSteps,
                 () => $"预防换源灵敏度：{AdvancedTuning.LiveLagSec}",
                 v => { AdvancedTuning.Apply(AdvancedTuning.SelfHealFailGate, AdvancedTuning.SelfHealReprobeMs, AdvancedTuning.ListCacheSec, AdvancedTuning.RetryBaseMs, AdvancedTuning.RetryMaxMs, AdvancedTuning.PrefetchWindowSec, v, AdvancedTuning.FailoverCapPerMin); PushTuningToRuntime(); },
                 () => AdvancedTuning.LiveLagSec);
-            AddKnob("每分钟换源上限，防连环快切（默认 10）",
+            AddPreset("默认 10 次/分",
                 AdvFailoverCapSteps,
                 () => $"防快切闸：{AdvancedTuning.FailoverCapPerMin} 次/分钟",
                 v => { AdvancedTuning.Apply(AdvancedTuning.SelfHealFailGate, AdvancedTuning.SelfHealReprobeMs, AdvancedTuning.ListCacheSec, AdvancedTuning.RetryBaseMs, AdvancedTuning.RetryMaxMs, AdvancedTuning.PrefetchWindowSec, AdvancedTuning.LiveLagSec, v); PushTuningToRuntime(); },
                 () => AdvancedTuning.FailoverCapPerMin);
             // 断流重试次数（老板 12-03 令接回旋钮）：出画后连续致命错误判死档——判据（会话层停止重试收口）
             // 与提示同吃这一个真实设置变量，不写死（vc12 拆的是死旋钮，本行有现役消费点）。
-            AddKnob("断流救几次才判死换台（默认不限制）",
+            AddPreset("默认 不限制",
                 AdvFailGateSteps,
                 () => $"断流重试次数：{FailGateText(AdvancedTuning.SelfHealFailGate)}",
                 v => { AdvancedTuning.Apply(v, AdvancedTuning.SelfHealReprobeMs, AdvancedTuning.ListCacheSec, AdvancedTuning.RetryBaseMs, AdvancedTuning.RetryMaxMs, AdvancedTuning.PrefetchWindowSec, AdvancedTuning.LiveLagSec, AdvancedTuning.FailoverCapPerMin, AdvancedTuning.StarveProbeSec, AdvancedTuning.StarvePreheatSec); PushTuningToRuntime(); },
                 () => AdvancedTuning.SelfHealFailGate, zeroAsUnlimited: true); // 0=不限制哨兵（老板 12-04 令：加 30/不限制两档，默认不限制）
             // 统一发令处饥饿阈值（老板 2026-12-02 拍板「60s/120s 同意且要加旋钮」）：
             // 后台四车道（取票＞探活＞预热＞订阅）排队超过阈值即提到最高后台道插队，防高道常满饿死低道
-            AddKnob("探活排队多久提到队头（默认 60 秒）",
+            AddPreset("默认 60 秒",
                 AdvStarveProbeSteps,
                 () => $"探活插队阈值：{AdvancedTuning.StarveProbeSec} 秒",
                 v => { AdvancedTuning.Apply(AdvancedTuning.SelfHealFailGate, AdvancedTuning.SelfHealReprobeMs, AdvancedTuning.ListCacheSec, AdvancedTuning.RetryBaseMs, AdvancedTuning.RetryMaxMs, AdvancedTuning.PrefetchWindowSec, AdvancedTuning.LiveLagSec, AdvancedTuning.FailoverCapPerMin, v, AdvancedTuning.StarvePreheatSec); PushTuningToRuntime(); },
                 () => AdvancedTuning.StarveProbeSec);
-            AddKnob("预热订阅排队多久插队（默认 120 秒）",
+            AddPreset("默认 120 秒",
                 AdvStarvePreheatSteps,
                 () => $"预热订阅插队阈值：{AdvancedTuning.StarvePreheatSec} 秒",
                 v => { AdvancedTuning.Apply(AdvancedTuning.SelfHealFailGate, AdvancedTuning.SelfHealReprobeMs, AdvancedTuning.ListCacheSec, AdvancedTuning.RetryBaseMs, AdvancedTuning.RetryMaxMs, AdvancedTuning.PrefetchWindowSec, AdvancedTuning.LiveLagSec, AdvancedTuning.FailoverCapPerMin, AdvancedTuning.StarveProbeSec, v); PushTuningToRuntime(); },
                 () => AdvancedTuning.StarvePreheatSec);
             // 缓冲三档（老板 2026-12-02 定稿接旋钮）：下发走内核 SetBufferConfigAsync，出厂 7s/30s/120s（老板 12-04 令），上限档含不限制
-            AddKnob("缓冲攒几秒才出画面（默认 7 秒）",
+            AddPreset("默认 7 秒",
                 AdvBufStartSteps,
                 () => $"起播水位：{MsSecText(AdvancedTuning.StartWatermarkMs)} 秒",
                 v => { AdvancedTuning.ApplyBuffer(v, AdvancedTuning.OngoingWatermarkMs, AdvancedTuning.MaxBufferMs); PushBufferToKernel(); },
                 () => (int)AdvancedTuning.StartWatermarkMs);
-            AddKnob("播放中存量跌破就继续攒（默认 60 秒）",
+            AddPreset("默认 60 秒",
                 AdvBufOngoingSteps,
                 () => $"播放中水位：{MsSecText(AdvancedTuning.OngoingWatermarkMs)} 秒",
                 v => { AdvancedTuning.ApplyBuffer(AdvancedTuning.StartWatermarkMs, v, AdvancedTuning.MaxBufferMs); PushBufferToKernel(); },
                 () => (int)AdvancedTuning.OngoingWatermarkMs);
-            AddKnob("最多囤多少存量，防吃内存（默认 不限制）",
+            AddPreset("默认 不限制",
                 AdvBufMaxSteps,
                 () => $"缓冲上限：{MaxBufText(AdvancedTuning.MaxBufferMs)}",
                 v => { AdvancedTuning.ApplyBuffer(AdvancedTuning.StartWatermarkMs, AdvancedTuning.OngoingWatermarkMs, v); PushBufferToKernel(); },
@@ -1208,8 +1241,8 @@ public partial class MainActivity
 
             var tip = new TextView(this)
             {
-                // vc105 老板令：文案放一行（原写死 \n 拆两行，改一行自然排版）
-                Text = "左右键切 − / +，确认键调档；到头即停。改坏了随时点「一键还原默认」回出厂值，全部即时生效。",
+                // 单页压缩口径：操作说明一行收干（档位选择模式：左右/确认=切档，上下=换行）
+                Text = "左右键或确认键切档，上下键换行；改坏了点「一键还原默认」回出厂，全部即时生效。",
                 TextSize = UiScale.Caption,
             };
             tip.SetTextColor(Color.ParseColor(InkTranslucency.TextSecondary));
@@ -1238,6 +1271,10 @@ public partial class MainActivity
             StyleOverlayButton(close, InkTranslucency.FocusDrawable());
             _advCells.Add(reset); // 底部按钮行收进焦点序列末组（仍在滚动区外，滚入逻辑自动跳过）
             _advCells.Add(close);
+            _advCellSteps.Add(null); // 按钮行无切档账，占位对齐（左右键=行内移焦点）
+            _advCellSteps.Add(null);
+            _advCellRow.Add(rowCounter); // 还原/关闭同行：左右键行内移焦点，上下键整行跨
+            _advCellRow.Add(rowCounter);
             int btnH = Dp(60); // #70 口径归一后实值直出：52dp 装不下 22sp 文字+28dp 内边距，抬到 60dp 保字完整
             btns.AddView(reset, new LinearLayout.LayoutParams(0, btnH, 1f));
             btns.AddView(close, new LinearLayout.LayoutParams(0, btnH, 1f));
@@ -1261,27 +1298,39 @@ public partial class MainActivity
     }
 
     /// <summary>焦点落到指定焦点位并滚入可视区（#61 同口径：焦点必须看得见）。
-    /// 旋钮位的滚入锚点取所在行（Top 相对滚动正文）；底部按钮行在滚动区外，无需滚。</summary>
+    /// 滚入锚点取所在行（Top 相对滚动正文）；档位行/动作行 cell 直挂正文，锚 cell 自身。</summary>
     private void FocusAdvCell(int idx)
     {
         if (idx < 0 || idx >= _advCells.Count) return;
         var cell = _advCells[idx];
         cell.RequestFocus();
-        if (cell.Parent is LinearLayout row && ReferenceEquals(row.Parent, _advScroll?.GetChildAt(0)))
-            _advScroll?.Post(() => _advScroll.SmoothScrollTo(0, Math.Max(0, row.Top - row.Height)));
+        var anchor = cell.Parent is LinearLayout row && ReferenceEquals(row.Parent, _advScroll?.GetChildAt(0)) ? (Android.Views.View)row : cell;
+        if (ReferenceEquals(anchor.Parent, _advScroll?.GetChildAt(0)))
+            _advScroll?.Post(() => _advScroll.SmoothScrollTo(0, Math.Max(0, anchor.Top - anchor.Height)));
     }
 
-    /// <summary>进阶调优显式焦点导航（#61 同口径：系统焦点搜索在自实现布局上不可靠，且焦点导航顺带滚动
-    /// 不可控——改为显式接管，焦点落位即滚入可视区，滚动确定性由本方法保证）：
-    /// 左右=焦点序列前/后一位（行内 −/+ 切换，行尾跨到下一行行首）；上下=跨一行（序列 stride 恒为 2）。
+    /// <summary>进阶调优显式焦点导航（2026-12-08 老板令改档位选择模式）：
+    /// 左右=当前行切档（循环回绕，焦点不动）；按钮行（无切档账）左右=序列内移焦点；
+    /// 上下=按行号账跨行（还原/关闭同行两位，整行跨）；焦点落位即滚入可视区。
     /// 封顶/到底停在原位不环绕；总是消费按键返回 true。</summary>
     private bool AdvFocusMove(int dx, int dy)
     {
         if (_advCells.Count == 0) return true;
-        int idx = CurrentFocus is TextView focused ? _advCells.IndexOf(focused) : -1;
-        if (idx < 0) { FocusAdvCell(_advCells.Count - 1); return true; } // 焦点异常兜底：回「关闭」
-        int stride = dy * 2; // 不变量：每行恒两位（−、+），底部还原/关闭也是两位
-        int next = Math.Min(_advCells.Count - 1, Math.Max(0, idx + dx + stride));
+        var cur = CurrentFocus as TextView;
+        int idx = cur is null ? -1 : _advCells.IndexOf(cur);
+        if (dx != 0)
+        {
+            // 档位选择：左右键切档（切档账=平行列表）；动作/按钮行退化为序列内移焦点
+            var step = idx >= 0 && idx < _advCellSteps.Count ? _advCellSteps[idx] : null;
+            if (step != null) { step(dx); return true; }
+            int nxt = Math.Min(_advCells.Count - 1, Math.Max(0, idx + dx));
+            if (nxt != idx) FocusAdvCell(nxt);
+            return true;
+        }
+        if (idx < 0) { FocusAdvCell(0); return true; } // 焦点异常兜底：回首行
+        int row = _advCellRow[idx] + dy;               // 上下=跨行（行号账）
+        if (row < 0 || row > _advCellRow[^1]) return true; // 封顶/到底停原位
+        int next = _advCellRow.IndexOf(row);           // 目标行首位
         if (next != idx) FocusAdvCell(next);
         return true;
     }
@@ -1295,6 +1344,8 @@ public partial class MainActivity
         _advOverlay = null;
         _advScroll = null;
         _advCells.Clear();
+        _advCellSteps.Clear(); // 切档账同步清
+        _advCellRow.Clear(); // 行号账同步清，重开面板不错位
     }
 
     private void SaveAdvancedTuning() // 旋钮写偏好（跨启动记忆；Apply 即生效）

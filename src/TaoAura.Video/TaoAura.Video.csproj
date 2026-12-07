@@ -23,7 +23,11 @@
          AI 优化站（AuraAiEnhancer）与日志出口（AuraLog）为纯逻辑零平台依赖，
          Win 端 AI 落地批（2026-12-04 老板令「Win端也要全面对齐上云」）起在 net10.0 一并编译，
          供 Win 壳层装配接缝（原生内核未装载=站关帧直通，既有设计）。 -->
-    <Compile Remove="AuraVideoPipeline.cs;AuraDeviceProbe.cs;AuraVideoEngine.cs;IAuraVideoSink.cs" />
+    <Compile Remove="AuraVideoPipeline.cs;AuraDeviceProbe.cs;AuraVideoEngine.cs;IAuraVideoSink.cs;AuraWatermark.cs" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(TargetFramework)'=='net10.0-android36.0'">
+    <!-- 起播水印标版（2026-12-08 老板令定稿）：随程序集内嵌，引擎自足零宿主依赖 -->
+    <EmbeddedResource Include="Assets\AuraWatermark.png" LogicalName="TaoAura.Video.AuraWatermark.png" />
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="TaoAura.Video.Tests" />

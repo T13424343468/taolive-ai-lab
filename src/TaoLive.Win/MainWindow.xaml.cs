@@ -545,18 +545,11 @@ public sealed partial class MainWindow : Window
                 else if (!_srcProbing) StartSrcProbe(src);
             }
             if (w <= 0) return "—";
-            // 2026-12-05 老板令改口径：长边超 1080 用 K 制（长边÷1000 一位小数、整去 .0，1580→1.6K）；
-            // 长边 ≤1080 仍按短边 P 制（888P/720P/1080P）（Win 端同步手机/电视）
-            return ResLabel(Math.Max(w, h), Math.Min(w, h));
+            // 2026-12-05 老板令：1080P 及以上改 K 制（1K/2K/4K/8K），以下仍 P 制（Win 端同步手机/电视）
+            return h >= 4320 ? "8K" : h >= 2160 ? "4K" : h >= 1440 ? "2K" : h >= 1080 ? "1K" : $"{h}P";
         }
         catch { return "—"; }
     }
-
-    /// <summary>分辨率档标签（2026-12-05 老板令改口径：长边 &gt;1080 用 K 制=长边÷1000 一位小数、
-    /// 四舍五入整除去 .0（1580→1.6K、2160→2.2K、4320→4.3K、2000→2K，3840→3.8K 不取整）；
-    /// 长边 ≤1080 仍按短边 P 制（888P/720P/1080P，1080 本身不显 1.08K）。</summary>
-    private static string ResLabel(int longSide, int shortSide)
-        => longSide > 1080 ? (longSide / 1000.0).ToString("0.#", System.Globalization.CultureInfo.InvariantCulture) + "K" : $"{shortSide}P";
 
     /// <summary>后台探当前源尺寸账（taoframe 短流，20 秒让路超时；独立通道与播放零共享）。</summary>
     private void StartSrcProbe(string url)

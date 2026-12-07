@@ -13,7 +13,7 @@
   <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
   <!-- 备份还原闸（老板 2026-12-03 00:4x 真机截图令，与手机版同口径）：allowBackup 默认开，
        卸载重装时系统还原旧库，清退批移出的错挂源随之复活、预置库落不了位——整机关备份。 -->
-  <application android:label="TaoLiveAI" android:icon="@mipmap/ic_launcher"
+  <application android:label="TaoLive" android:icon="@mipmap/ic_launcher"
                android:banner="@drawable/tv_banner"
                android:theme="@style/TaoLiveTheme"
                android:allowBackup="false"

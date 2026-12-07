@@ -20,10 +20,12 @@ public sealed class ProbeScheduler : IProbeScheduler
     public int BatchLimit { get; set; } = 50;
     /// <summary>同源探活最小间隔（老板 2026-12-02 令：同源台间 ≥30 秒，拉开不齐射）。</summary>
     public TimeSpan MinGapPerOrigin { get; set; } = TimeSpan.FromSeconds(30);
-    /// <summary>活源复探周期（老板 2026-12-02 令：活源 5 分钟复探，不探一次就丢）。</summary>
+    /// <summary>活源复探周期（老板 2026-12-02 令：活源 5 分钟复探，不探一次就丢；后台档 2.5 分钟）。</summary>
     public TimeSpan HealthyReprobeInterval { get; set; } = TimeSpan.FromMinutes(5);
-    /// <summary>复探时刻抖动上限（毫秒）：打散同源同拍齐射。</summary>
+    /// <summary>复探时刻抖动上限（毫秒）：打散同源同拍齐射（后台档 15 秒）。</summary>
     public int JitterMaxMs { get; set; } = 30_000;
+    /// <summary>失败退避起步（分钟，后台运行档旋钮）：翻倍封顶 24h 不动；前台 5、后台 2.5。</summary>
+    public double FailBackoffBaseMin { get; set; } = 5;
     /// <summary>测速复测间隔（老板 2026-12-02 令「4项马上铺开设计落码真接线」）：
     /// 窗口内已有新鲜速度样本不重复实拉，控流量；过期再测，速度跟手不陈旧。</summary>
     public TimeSpan SpeedRecheckInterval { get; set; } = TimeSpan.FromMinutes(30);
@@ -42,6 +44,11 @@ public sealed class ProbeScheduler : IProbeScheduler
     /// <summary>网络采样通知（断网监测数据源）：每次探活回执 success+时延；
     /// 端壳断网守卫凭此判网络恢复沿，替代退役的壳层探活喂点。</summary>
     public event Action<bool, int>? NetworkSample;
+
+    /// <summary>正播让路钩子（老板 2026-12-06 令「正播不判死」）：端壳装配——入参源 URL，
+    /// 命中=该源属正播中的台。命中源本轮探活让路：重排队 +2 分钟跳过，不计失败不进退避账。
+    /// 未装配（null）按原节奏走。</summary>
+    public static Func<string, bool>? PlayingChannelUrlGuard;
 
     private readonly ISourceRepository _sources;
     private readonly ISourceProbeQueueRepository _queue;
@@ -78,6 +85,16 @@ public sealed class ProbeScheduler : IProbeScheduler
         _scheduler = scheduler;
     }
 
+    /// <summary>后台运行档落档（老板 2026-12-06 令）：探活活源复探 5min→2.5min、抖动 30s→15s、
+    /// 失败退避起步 5min→2.5min（翻倍封顶 24h 不动）；同源最小间隔 30s 与测速复测 30min 保留不动。
+    /// 由 AppHost 经 RunProfile.Subscribe 装配，前后台切换零重启。</summary>
+    public void ApplyRunProfile(bool background)
+    {
+        HealthyReprobeInterval = background ? TimeSpan.FromMinutes(2.5) : TimeSpan.FromMinutes(5);
+        JitterMaxMs = background ? 15_000 : 30_000;
+        FailBackoffBaseMin = background ? 2.5 : 5;
+    }
+
     public async Task RunDueAsync(CancellationToken ct)
     {
         try
@@ -96,11 +113,19 @@ public sealed class ProbeScheduler : IProbeScheduler
                 }
                 if (OriginProbedTooSoon(source.Url))
                     continue;
+                // 正播让路缓判（老板 2026-12-06 令「正播不判死」）：正播中的台探活让路——
+                // 重排队 +2 分钟跳过本轮，不计失败不进退避账；端壳装配 guard（正播台源 URL 集合），未装配按原节奏走
+                if (PlayingChannelUrlGuard?.Invoke(source.Url) == true)
+                {
+                    await _queue.DequeueAsync(item.SourceId, ct);
+                    await _queue.EnqueueAsync(item.SourceId, Now().AddMinutes(2).ToString("O"), 0, ct);
+                    continue;
+                }
                 // 统一发令处（老板 2026-12-02 拍板）：探活进 Probe 道排队，播放优先、严格道序；
                 // 车道内顺序（库队列+优先级+同源间隔+抖动）原样保留。未装配发令处按旧闸走（测试桩兼容）。
                 IDisposable lease;
                 if (_scheduler is { } sched)
-                    lease = await sched.AcquireAsync(OutboundScheduler.Lane.Probe, ct).ConfigureAwait(false);
+                    lease = await sched.AcquireAsync(OutboundScheduler.Lane.Probe, ct, OriginKey(source.Url)).ConfigureAwait(false);
                 else if (!_gate.TryAcquire("probe", out var l)) return;
                 else lease = l;
                 using (lease)
@@ -139,8 +164,9 @@ public sealed class ProbeScheduler : IProbeScheduler
         }
     }
 
-    /// <summary>origin 键：URL 主机（同主机=同源，含端口差异忽略——同站不同端口也拉开）。</summary>
-    private static string? OriginKey(string url)
+    /// <summary>origin 键：URL 主机（同主机=同源，含端口差异忽略——同站不同端口也拉开）。
+    /// internal：统一发令处同源锁按 origin 排队（并发量定稿，探活道传 origin）。</summary>
+    internal static string? OriginKey(string url)
     {
         return Uri.TryCreate(url, UriKind.Absolute, out var u) && u.Host.Length > 0
             ? u.Host.ToLowerInvariant()
@@ -222,20 +248,15 @@ public sealed class ProbeScheduler : IProbeScheduler
             return;
         }
 
-        // 失败路径：永久类连续 N 次判死拉黑；可自愈类降频重探不轻易拉黑
+        // 失败路径（老板 2026-12-06 令「探活不拉黑」）：只记 Dead+指数退避重探，永不写拉黑——
+        // 存量拉黑源走既有复活重探自然洗白（探活成功自动解黑）；种子内置假源/广告页拉黑
+        // （BuiltinSeed 坐实名单）非探活所为，保留不动
         var newStreak = failStreak + 1;
         await _sources.UpdateStatusAsync(sourceId, SourceStatus.Dead, score, ct);
-        var permanent = failReason is not null && FailReason.IsPermanent(failReason);
-        if (permanent && newStreak >= DeathStreak)
-        {
-            await _sources.SetBlacklistedAsync(sourceId, true, ct);
-            await _queue.DequeueAsync(sourceId, ct);
-            await _queue.EnqueueAsync(sourceId, Now().Add(ResurrectInterval).ToString("O"), 0, ct);
-            return;
-        }
 
-        // 失败源插队重探：首次失败 priority=1 尽快确认死活，其后指数退避
-        var backoff = TimeSpan.FromMinutes(Math.Min(5 * Math.Pow(2, newStreak - 1), 24 * 60));
+        // 失败源插队重探：首次失败 priority=1 尽快确认死活，其后指数退避（起步走运行档旋钮：
+        // 前台 5min、后台 2.5min，翻倍封顶 24h 不动——老板 12-06 令「封顶 24h 不动」）
+        var backoff = TimeSpan.FromMinutes(Math.Min(FailBackoffBaseMin * Math.Pow(2, newStreak - 1), 24 * 60));
         await _queue.DequeueAsync(sourceId, ct);
         await _queue.EnqueueAsync(sourceId, Now().Add(backoff).ToString("O"), newStreak == 1 ? 1 : 0, ct);
         await _queue.SetFailStreakAsync(sourceId, newStreak, ct);

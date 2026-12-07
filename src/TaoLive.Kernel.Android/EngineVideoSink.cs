@@ -25,8 +25,4 @@ public interface IEngineVideoSink : IDisposable
 
     /// <summary>AI 推理在班旗（2138 班甲）：真=渲染线程正跑 AI 推理（忙非死），探针放宽心跳判据防慢帧误摘。</summary>
     bool StageBusy { get; }
-
-    /// <summary>进水断流旗（2026-12-05 真机黑屏+帧差恒 0 实锤）：收到过帧后连续 10 秒无新帧=解码器
-    /// 输出面没跟住本挂点。探针据此摘挂点重挂（解码器重新指到新挂点进水面），不等心跳线。</summary>
-    bool IsInputStarved { get; }
 }
