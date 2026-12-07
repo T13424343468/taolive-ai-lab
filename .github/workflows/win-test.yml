@@ -23,6 +23,7 @@ jobs:
           key: nuget-win-${{ hashFiles('src/**/*.csproj','tests/**/*.csproj') }}
           restore-keys: nuget-win-
       - uses: actions/setup-dotnet@v4
+      - uses: microsoft/setup-msbuild@v2
         with:
           dotnet-version: '10.0.404'
       - name: Run full test suite
@@ -41,10 +42,11 @@ jobs:
           key: nuget-win-${{ hashFiles('src/**/*.csproj') }}
           restore-keys: nuget-win-
       - uses: actions/setup-dotnet@v4
+      - uses: microsoft/setup-msbuild@v2
         with:
           dotnet-version: '10.0.404'
       - name: Build Win shell (x64, warnings-as-errors)
-        run: C:/PROGRA~1/MICROS~2/2022/Enterprise/MSBuild/Current/Bin/MSBuild.exe src/TaoLive.Win/TaoLive.Win.csproj -m:1 -p:Configuration=Release -p:Platform=x64 -restore
+        run: msbuild src/TaoLive.Win/TaoLive.Win.csproj -m:1 -p:Configuration=Release -p:Platform=x64 -restore
       - name: XAML compiler forensics (XamlCompiler exit 1 无明细，取 output.json 定位)
         if: failure()
         shell: pwsh
@@ -71,6 +73,7 @@ jobs:
           key: nuget-win-${{ hashFiles('src/**/*.csproj') }}
           restore-keys: nuget-win-
       - uses: actions/setup-dotnet@v4
+      - uses: microsoft/setup-msbuild@v2
         with:
           dotnet-version: '10.0.404'
       - name: Publish self-contained (x64)
@@ -405,10 +408,11 @@ jobs:
           key: nuget-win-${{ hashFiles('src/**/*.csproj') }}
           restore-keys: nuget-win-
       - uses: actions/setup-dotnet@v4
+      - uses: microsoft/setup-msbuild@v2
         with:
           dotnet-version: '10.0.404'
       - name: Build Win shell (x64)
-        run: C:/PROGRA~1/MICROS~2/2022/Enterprise/MSBuild/Current/Bin/MSBuild.exe src/TaoLive.Win/TaoLive.Win.csproj -m:1 -p:Configuration=Release -p:Platform=x64 -restore
+        run: msbuild src/TaoLive.Win/TaoLive.Win.csproj -m:1 -p:Configuration=Release -p:Platform=x64 -restore
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
