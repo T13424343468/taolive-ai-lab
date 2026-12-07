@@ -285,14 +285,6 @@ jobs:
             logcat-full.txt
           if-no-files-found: warn
 
-      - name: Stability watch (5min alive check)
-        run: |
-          sleep 300
-          adb shell "ps -A | grep taolive" > proc-ps-5min.txt || true
-          adb shell screencap -p /sdcard/launch.png && adb pull /sdcard/launch.png launch-8min.png || true
-          adb shell "dumpsys dropbox --print" > dropbox-5min.txt 2>/dev/null || true
-          if [ -s proc-ps-5min.txt ]; then echo "APP_ALIVE_AT_5MIN"; else echo "APP_DEAD_AT_5MIN"; fi
-
       - name: Clean-pref control (清档对照：pm clear 后重启，画面应回 16:9 居中)
         run: |
           adb shell pm clear com.taolive.ai || true
