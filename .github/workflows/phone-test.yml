@@ -197,7 +197,7 @@ jobs:
           <map>
               <boolean name="orientation_lock" value="true" />
               <boolean name="orientation_lock_landscape" value="true" />
-              <string name="aura_force_tier" value="SdrEnhance" />
+              <string name="aura_force_tier">SdrEnhance</string>
           </map>
           XML
           adb push taolive_prefs.xml /data/data/com.taolive.ai/shared_prefs/taolive_prefs.xml || echo "SEED_PUSH_FAILED"
@@ -241,7 +241,7 @@ jobs:
           <map>
               <boolean name="orientation_lock" value="true" />
               <boolean name="orientation_lock_landscape" value="true" />
-              <string name="aura_force_tier" value="HdrGlobal" />
+              <string name="aura_force_tier">HdrGlobal</string>
           </map>
           XML
           adb push taolive_prefs.xml /data/data/com.taolive.ai/shared_prefs/taolive_prefs.xml || echo "SEED_PUSH_FAILED"
@@ -285,7 +285,7 @@ jobs:
           <map>
               <boolean name="orientation_lock" value="true" />
               <boolean name="orientation_lock_landscape" value="true" />
-              <string name="aura_force_tier" value="HdrFull" />
+              <string name="aura_force_tier">HdrFull</string>
           </map>
           XML
           adb push taolive_prefs.xml /data/data/com.taolive.ai/shared_prefs/taolive_prefs.xml || echo "SEED_PUSH_FAILED"
