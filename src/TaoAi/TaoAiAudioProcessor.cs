@@ -81,7 +81,13 @@ public sealed class TaoAiAudioProcessor : BaseAudioProcessor
         }
 
         var outBuf = ReplaceOutputBuffer(written * 2)!;
-        if (written > 0) outBuf.AsShortBuffer().Put(_outScratch, 0, written);
+        if (written > 0)
+        {
+            outBuf.AsShortBuffer().Put(_outScratch, 0, written);
+            outBuf.Position(written * 2); // 视图写只推进视图 position，先同步父 position 再 Flip
+            outBuf.Flip(); // 写完 Flip（媒体库契约）：不 Flip 则 getOutput 读不到=静音
+        }
+        input.Position(input.Limit()); // 消费输入（AudioProcessor 契约）：progressMade 判据靠 input.remaining 前进，不消费=串联链卡死
     }
 
     /// <summary>流尾收尾：尾帧补零进内核后吐净真实帧数（不足一块的尾样本不丢）。</summary>
@@ -95,6 +101,8 @@ public sealed class TaoAiAudioProcessor : BaseAudioProcessor
         {
             var outBuf = ReplaceOutputBuffer(written * 2)!;
             outBuf.AsShortBuffer().Put(_outScratch, 0, written);
+            outBuf.Position(written * 2); // 视图写只推进视图 position，先同步父 position 再 Flip
+            outBuf.Flip();
         }
         base.OnQueueEndOfStream();
     }

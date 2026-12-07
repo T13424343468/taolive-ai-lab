@@ -252,6 +252,13 @@ public sealed class ExoPlayerKernel : KernelBase, IPlayerKernel, IPlayerKernelEx
         {
             if (input is null) throw new ArgumentNullException(nameof(input));
             int shorts = input.AsShortBuffer().Remaining();
+            if (shorts == 0)
+            {
+                // 空轮询早退（12-07 崩溃根因修复）：EMPTY 哨兵进账只交回空出，不拷贝不写零——
+                // ReplaceOutputBuffer(0) 返回同一 EMPTY 哨兵，Put 自身即 IllegalArgumentException 自拷崩溃。
+                ReplaceOutputBuffer(0);
+                return;
+            }
             bool open = gateOpen(); // 直出放行 + 宿主首帧账（构造期注入，见类注）
             if (open && !_opened)
             {
@@ -278,13 +285,16 @@ public sealed class ExoPlayerKernel : KernelBase, IPlayerKernel, IPlayerKernelEx
             var outBuf = ReplaceOutputBuffer(shorts * 2)!;
             if (open)
             {
-                outBuf.Put(input); // 直通：原样拷出（input 被消费，契约口径）
+                outBuf.Put(input); // 直通：原样拷出（Put 推进父 position，input 被消费，契约口径）
+                outBuf.Flip(); // 写完 Flip（媒体库契约）：不 Flip 则 getOutput 读不到=静音
                 return;
             }
             // 闸关：输出等长静音（时间线照走，画面就绪即同出）；输入必须吃干（AudioProcessor 契约：
             // 处理器返回时输入须消费完，不消费=下游缓冲错位/异常）
             if (_zeros.Length < shorts) _zeros = new short[shorts];
             outBuf.Order(Java.Nio.ByteOrder.NativeOrder()!)!.AsShortBuffer().Put(_zeros, 0, shorts);
+            outBuf.Position(shorts * 2); // 视图写只推进视图 position，先同步父 position 再 Flip
+            outBuf.Flip();
             input.Position(input.Limit());
         }
 
