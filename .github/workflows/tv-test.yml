@@ -225,7 +225,7 @@ jobs:
       - name: Full-function matrix (T01-T29 全功能全机制实弹)
         run: |
           pip3 install --quiet pillow numpy || true
-          MATRIX_RANGE="${ github.event.inputs.matrix_range }" python3 tests/cloud/matrix/run_matrix.py com.taolive.tv tv
+          MATRIX_RANGE="${{ github.event.inputs.matrix_range }}" python3 tests/cloud/matrix/run_matrix.py com.taolive.tv tv
       - name: Upload matrix evidence
         uses: actions/upload-artifact@v4
         if: always()
