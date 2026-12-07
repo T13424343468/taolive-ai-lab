@@ -37,9 +37,7 @@ Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "tests", "tests", "{0AB3BF05
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "TaoAura.Video.Tests", "tests\TaoAura.Video.Tests\TaoAura.Video.Tests.csproj", "{8D245BC1-D1C6-4CB5-8723-9DD2A482FFD4}"
 EndProject
-Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "TaoAi", "src\TaoAi\TaoAi.csproj", "{1CA7CFE0-73C6-4183-ADC8-2F14C9ECF5E7}"
 EndProject
-Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "TaoAi.Core", "src\TaoAi.Core\TaoAi.Core.csproj", "{1CA7CFE1-73C6-4183-ADC8-2F14C9ECF5E7}"
 EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
