@@ -29,7 +29,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.6.250205002" />
+    <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.7.250401001" />
     <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.26100.1742" />
     <!-- Win2D：抽屉/浮层 GaussianBlur 毛玻璃画刷（v5 透明底+blur16 口径） -->
     <PackageReference Include="Microsoft.Graphics.Win2D" Version="1.2.0" />
