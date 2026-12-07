@@ -213,7 +213,13 @@ jobs:
           Start-Sleep -Seconds 30;  Snap "win-frame-130s.png"
 
           $alive = Get-Process -Id $p.Id -ErrorAction SilentlyContinue
-          if (-not $alive) { Write-Host "SMOKE_FAIL: 进程在取证期间退出"; exit 1 }
+          if (-not $alive) {
+            Write-Host "SMOKE_FAIL: 进程在取证期间退出"
+            Write-Host "=== 崩溃取证：Application 事件日志近 10 分钟 Error ==="
+            Get-WinEvent -FilterHashtable @{LogName='Application'; Level=2; StartTime=(Get-Date).AddMinutes(-10)} -ErrorAction SilentlyContinue |
+              ForEach-Object { Write-Host "[$($_.TimeCreated)] $($_.ProviderName): $($_.Message)" } | Select-Object -First 40
+            exit 1
+          }
 
           $d1 = CenterDiff "win-frame-040s.png" "win-frame-070s.png"
           $d2 = CenterDiff "win-frame-070s.png" "win-frame-100s.png"
@@ -420,7 +426,7 @@ jobs:
       - name: Full-function matrix (W01-W18 全功能全机制实弹)
         shell: pwsh
         run: |
-          $exe = Get-ChildItem "src/TaoLive.Win/bin/Release" -Recurse -Filter "TaoLive.Win.exe" | Select-Object -First 1
+          $exe = Get-ChildItem "src/TaoLive.Win/bin" -Recurse -Filter "TaoLive.Win.exe" | Select-Object -First 1
           if (-not $exe) { Write-Host "WIN_EXE_NOT_FOUND"; exit 1 }
           Write-Host "EXE: $($exe.FullName)"
           python tests/cloud/matrix/run_matrix.py "$($exe.FullName)" win
