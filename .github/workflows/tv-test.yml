@@ -11,6 +11,7 @@ on:
     branches: [main]
     paths:
       - 'src/**'
+      - 'tests/cloud/**'
       - '.github/workflows/tv-test.yml'
 
 jobs:
